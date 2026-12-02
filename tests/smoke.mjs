@@ -525,6 +525,18 @@ ok(
   },
 )
 ok('media preflight has empty body', (await preflight.text()).length === 0)
+// PNA(Private Network Access):dsh-app 页面直连本地端口的预检必须放行
+// Access-Control-Allow-Private-Network,否则 fetch 直接 TypeError。
+ok(
+  'media preflight allows Private Network Access',
+  preflight.headers.get('access-control-allow-private-network') === 'true',
+  { acapn: preflight.headers.get('access-control-allow-private-network') },
+)
+// 跨站防护:恶意网页借本机端口代拉 B 站内容 → 拒 403(与 DSH Host/Origin 围栏同策略)
+const crossSite = await fetch(base + '/dsh-bili/media?bvid=BV1GJ411x7h7&cid=137649199', {
+  headers: { 'Sec-Fetch-Site': 'cross-site' },
+})
+ok('media route rejects cross-site requests', crossSite.status === 403, { status: crossSite.status })
 // 预检必须很快返回（衡量是否误走媒体代理导致挂住）；本地 204 应远低于 2s。
 const pfStart = Date.now()
 await fetch(base + '/dsh-bili/media?bvid=BV1GJ411x7h7&cid=137649199&kind=video&idx=0&qn=80', {

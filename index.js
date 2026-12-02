@@ -342,10 +342,24 @@ export function apply(ctx) {
 
       // 播放流代理：带 Range 转发，供 <video> 加载/拖进度。
       // ?kind=video|audio&idx=N → 代理 DASH 分轨（MSE 用）；否则代理单文件 mp4。
+      //
+      // auth:'anonymous' 是**必须的**：DSH 桌面端把 Host 鉴权 Cookie 收在主进程里
+      // （dsh-app:// 转发层转发时才注入），webview 页面自己的 Cookie 库里没有、也不允许有
+      // （启动时 removeLegacyHostCookies 会主动清掉 dsh-auth-*）。页面直连
+      // http://127.0.0.1:<port> 的 mediaBase 请求（<video> src 与 MSE fetch 的首选路径）
+      // 因此拿不到 Cookie。路由默认 auth:'required' 时这些请求一律 401：
+      //   · 720p 单文件 → error → 回退相对代理 → 转发层扣掉 Content-Length →
+      //     video.seekable 恒为空 → **能播但拖不动进度条**；
+      //   · MSE fetch → 直连失败走相对代理 → 三跳链路（页面→转发层→Host→CDN），
+      //     任何一跳断开都算整条流失败，直接触发降级。
+      // 放行匿名后页面可直连，拿到完整 206/Content-Length（可 seek），链路也少两跳。
+      // 该路由只代理 B 站 CDN 内容，监听器本来就只绑 loopback，匿名风险可接受；
+      // 其余路由（play/state/download…）仍走默认 required。
       disposers.push(
         child.webServer.register({
           kind: 'exact',
           path: MEDIA_ROUTE,
+          auth: 'anonymous',
           handler: (req, res) => {
             // CORS 预检：MSE 用 fetch 从页面直连 127.0.0.1 拉分轨（跨源），且带了 Range
             // 这个非「简单请求」头，浏览器一定先发 OPTIONS。**必须在这里直接答，绝不能
@@ -357,10 +371,30 @@ export function apply(ctx) {
                   'Access-Control-Allow-Origin': '*',
                   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
                   'Access-Control-Allow-Headers': 'Range, Content-Type, If-Range',
+                  // PNA（Private Network Access）：dsh-app:// 页面（自定义协议源）直连
+                  // 127.0.0.1 属于「非本地源访问本地网络」，Chromium 会发带
+                  // Access-Control-Request-Private-Network 的预检；不答这个头预检就失败，
+                  // 页面侧 fetch 直接 TypeError（这正是 hdDiag 里 fetch-fallback-rel
+                  // reason=TypeError 的来源），<video> 直连也会被同样拦下。
+                  'Access-Control-Allow-Private-Network': 'true',
                   'Access-Control-Max-Age': '600',
                   'Content-Length': '0',
                 })
                 res.end()
+              } catch {
+                /* connection gone */
+              }
+              return
+            }
+            // 跨站防护(与 DSH Host/Origin 围栏同策略):匿名 + ACAO:* 意味着任何
+            // 网页都能借本机端口和用户 Cookie 代拉 B 站内容(含登录才可见的高清晰度)。
+            // 浏览器对跨站子资源/预检一定带 Sec-Fetch-Site: cross-site(本 GUI 页面的
+            // 同源请求是 same-origin,经 dsh-app 转发层的内部请求则没有该头)——
+            // 只挡 cross-site,不影响任何合法通路,又封掉「恶意网页当跳板」这条路。
+            if (typeof req.headers['sec-fetch-site'] === 'string' && req.headers['sec-fetch-site'] === 'cross-site') {
+              try {
+                res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' })
+                res.end('media: cross-site forbidden')
               } catch {
                 /* connection gone */
               }
@@ -402,6 +436,8 @@ export function apply(ctx) {
                   'Cache-Control': 'private, max-age=600',
                   // MSE 用 fetch 从页面直连 127.0.0.1 拉分轨（不同源），必须有 CORS 头。
                   'Access-Control-Allow-Origin': '*',
+                  // PNA：非预检请求（如 <video> no-cors 媒体加载）被拦时同样要看到放行。
+                  'Access-Control-Allow-Private-Network': 'true',
                 }
                 if (upstream.headers['content-length']) headers['Content-Length'] = upstream.headers['content-length']
                 if (upstream.headers['content-range']) headers['Content-Range'] = upstream.headers['content-range']

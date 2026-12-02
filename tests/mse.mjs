@@ -809,6 +809,394 @@ ok('supported() false without MediaSource', dash.supported() === false)
     if (savedURL3 !== undefined) globalThis.URL = savedURL3
     else delete globalThis.URL
   }
+  // ── 停滞看门狗:挂死流(不吐数据不报错)→ 按阈值反复重连 → 连续 3 次后降级 ──
+  {
+    const MS4 = function () {
+      const ms = {
+        readyState: 'open',
+        duration: NaN,
+        listeners: {},
+        addEventListener(t, h) {
+          ;(ms.listeners[t] = ms.listeners[t] || []).push(h)
+        },
+        removeEventListener() {},
+        addSourceBuffer() {
+          const sb = {
+            updating: false,
+            buffered: { length: 0, start: () => 0, end: () => 0 },
+            listeners: {},
+            addEventListener(t, h) {
+              ;(sb.listeners[t] = sb.listeners[t] || []).push(h)
+            },
+            removeEventListener() {},
+            appendBuffer() {
+              sb.updating = true
+              setTimeout(() => {
+                sb.updating = false
+                ;(sb.listeners.updateend || []).forEach((h) => h())
+              }, 0)
+            },
+            remove() {},
+            abort() {},
+          }
+          return sb
+        },
+        endOfStream() {},
+      }
+      setTimeout(() => (ms.listeners.sourceopen || []).forEach((h) => h()), 0)
+      return ms
+    }
+    const savedMS4 = globalThis.MediaSource
+    const savedURL4 = globalThis.URL
+    globalThis.MediaSource = MS4
+    globalThis.URL = { createObjectURL: () => 'blob:stall', revokeObjectURL() {} }
+
+    const initV4 = join(box('ftyp', ascii('isom')), box('moov', box('trak', box('mdia', mdhd(16000)))))
+    let streamStarts = 0
+    let fallback4 = null
+    const player4 = dash.create({
+      video: { currentTime: 0, paused: false, fastSeek() {}, play() {}, set src(u) {}, get src() { return '' } },
+      duration: 60,
+      horizon: 5,
+      evictBehind: 3,
+      // 快速阈值:50ms 轮询 + 300ms 停滞 + 50ms 重试 → 一轮 ~350ms,4 轮 ~1.4s 触发降级
+      tickMs: 50,
+      stallMs: 300,
+      retryDelayMs: 50,
+      tracks: {
+        video: { media: '/m?kind=video', mimeType: 'video/mp4', codecs: 'avc1.640028' },
+        audio: { media: '/m?kind=audio', mimeType: 'audio/mp4', codecs: 'mp4a.40.2' },
+      },
+      fetchFn: (url, init) => {
+        const range = String((init && init.headers && init.headers.Range) || '')
+        if (range.indexOf('bytes=0-') === 0) {
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => String(initV4.length), has: () => true },
+            arrayBuffer: () => Promise.resolve(Uint8Array.from(initV4)),
+          })
+        }
+        streamStarts += 1
+        // 挂死流:响应头立即返回,body 永不吐数据也永不报错
+        return Promise.resolve({
+          ok: true,
+          status: 206,
+          headers: { get: () => '', has: () => true },
+          body: { getReader: () => ({ read: () => new Promise(() => {}), cancel() {} }) },
+        })
+      },
+      onFallback: (r) => {
+        fallback4 = r
+      },
+    })
+    player4.load()
+    await sleep(2600)
+    ok('stall watchdog reconnects hung streams', streamStarts >= 4, { streamStarts })
+    ok('stall watchdog degrades after 3 stalled rounds', fallback4 !== null && String(fallback4).indexOf('停滞') !== -1, fallback4)
+    player4.destroy()
+    if (savedMS4 !== undefined) globalThis.MediaSource = savedMS4
+    else delete globalThis.MediaSource
+    if (savedURL4 !== undefined) globalThis.URL = savedURL4
+    else delete globalThis.URL
+  }
+
+  // ── 原地续传:读到半个 fragment 断流 → 从该 fragment 的 moof 起点重拉(不重复不缺段) ──
+  {
+    const MS5 = function () {
+      const ms = {
+        readyState: 'open',
+        duration: NaN,
+        listeners: {},
+        addEventListener(t, h) {
+          ;(ms.listeners[t] = ms.listeners[t] || []).push(h)
+        },
+        removeEventListener() {},
+        addSourceBuffer() {
+          const sb = {
+            updating: false,
+            buffered: { length: 0, start: () => 0, end: () => 0 },
+            listeners: {},
+            addEventListener(t, h) {
+              ;(sb.listeners[t] = sb.listeners[t] || []).push(h)
+            },
+            removeEventListener() {},
+            appendBuffer() {
+              sb.updating = true
+              setTimeout(() => {
+                sb.updating = false
+                ;(sb.listeners.updateend || []).forEach((h) => h())
+              }, 0)
+            },
+            remove() {},
+            abort() {},
+          }
+          return sb
+        },
+        endOfStream() {},
+      }
+      setTimeout(() => (ms.listeners.sourceopen || []).forEach((h) => h()), 0)
+      return ms
+    }
+    const savedMS5 = globalThis.MediaSource
+    const savedURL5 = globalThis.URL
+    globalThis.MediaSource = MS5
+    globalThis.URL = { createObjectURL: () => 'blob:resume', revokeObjectURL() {} }
+
+    const initV5 = join(box('ftyp', ascii('isom')), box('moov', box('trak', box('mdia', mdhd(16000)))))
+    const initA5 = join(box('ftyp', ascii('isom')), box('moov', box('trak', box('mdia', mdhd(48000)))))
+    const frag1 = join(moofWithDecode(16000 * 1), box('mdat', new Uint8Array(64).fill(4)))
+    const frag2 = join(moofWithDecode(16000 * 2), box('mdat', new Uint8Array(64).fill(7)))
+    const expectedResume = initV5.length + frag1.length
+    const mediaRanges = []
+    let videoRound = 0
+    const player5 = dash.create({
+      video: { currentTime: 0, paused: false, fastSeek() {}, play() {}, set src(u) {}, get src() { return '' } },
+      duration: 60,
+      horizon: 5,
+      evictBehind: 3,
+      tickMs: 100000, // 不让停滞看门狗掺和,专测错误路径的续传
+      retryDelayMs: 30,
+      tracks: {
+        video: { media: '/m?kind=video', mimeType: 'video/mp4', codecs: 'avc1.640028' },
+        audio: { media: '/m?kind=audio', mimeType: 'audio/mp4', codecs: 'mp4a.40.2' },
+      },
+      fetchFn: (url, init) => {
+        const range = String((init && init.headers && init.headers.Range) || '')
+        const isAudio = String(url).indexOf('audio') !== -1
+        if (range.indexOf('bytes=0-') === 0) {
+          const ib = isAudio ? initA5 : initV5
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => String(ib.length), has: () => true },
+            arrayBuffer: () => Promise.resolve(Uint8Array.from(ib)),
+          })
+        }
+        if (isAudio) {
+          // 音频轨一次给完整分片后结束,不参与续传
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => '', has: () => true },
+            body: {
+              getReader() {
+                let done = false
+                return {
+                  read() {
+                    if (done) return Promise.resolve({ done: true })
+                    done = true
+                    return Promise.resolve({ done: false, value: Uint8Array.from(join(moofWithDecode(48000 * 1), box('mdat', new Uint8Array(32).fill(5)))) })
+                  },
+                  cancel() {},
+                }
+              },
+            },
+          })
+        }
+        mediaRanges.push(range)
+        videoRound += 1
+        if (videoRound === 1) {
+          // 第一轮:完整 frag1 + 半个 frag2,然后断流(rejection)
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => '', has: () => true },
+            body: {
+              getReader() {
+                let step = 0
+                return {
+                  read() {
+                    if (step === 0) {
+                      step = 1
+                      return Promise.resolve({ done: false, value: Uint8Array.from(frag1) })
+                    }
+                    if (step === 1) {
+                      step = 2
+                      return Promise.resolve({ done: false, value: Uint8Array.from(frag2.subarray(0, 20)) })
+                    }
+                    return Promise.reject(new TypeError('network error'))
+                  },
+                  cancel() {},
+                }
+              },
+            },
+          })
+        }
+        // 续传轮:直接给 frag2 完整数据(断言用 Range,这里行为不限)
+        return Promise.resolve({
+          ok: true,
+          status: 206,
+          headers: { get: () => '', has: () => true },
+          body: {
+            getReader() {
+              let done = false
+              return {
+                read() {
+                  if (done) return Promise.resolve({ done: true })
+                  done = true
+                  return Promise.resolve({ done: false, value: Uint8Array.from(frag2) })
+                },
+                cancel() {},
+              }
+            },
+          },
+        })
+      },
+      onFallback: () => {},
+    })
+    player5.load()
+    await sleep(400)
+    ok('resume fires exactly one refetch', mediaRanges.length === 2, mediaRanges)
+    ok(
+      'resume offset = start of first incomplete fragment (no dup, no gap)',
+      String(mediaRanges[1]) === 'bytes=' + expectedResume + '-',
+      { got: mediaRanges[1], want: 'bytes=' + expectedResume + '-' },
+    )
+    player5.destroy()
+    if (savedMS5 !== undefined) globalThis.MediaSource = savedMS5
+    else delete globalThis.MediaSource
+    if (savedURL5 !== undefined) globalThis.URL = savedURL5
+    else delete globalThis.URL
+  }
+
+  // ── 续传重拉非 206(200 全量)→ 拒绝带着错误基准续传,重试耗尽后降级 ──
+  {
+    const MS6 = function () {
+      const ms = {
+        readyState: 'open',
+        duration: NaN,
+        listeners: {},
+        addEventListener(t, h) {
+          ;(ms.listeners[t] = ms.listeners[t] || []).push(h)
+        },
+        removeEventListener() {},
+        addSourceBuffer() {
+          const sb = {
+            updating: false,
+            buffered: { length: 0, start: () => 0, end: () => 0 },
+            listeners: {},
+            addEventListener(t, h) {
+              ;(sb.listeners[t] = sb.listeners[t] || []).push(h)
+            },
+            removeEventListener() {},
+            appendBuffer() {
+              sb.updating = true
+              setTimeout(() => {
+                sb.updating = false
+                ;(sb.listeners.updateend || []).forEach((h) => h())
+              }, 0)
+            },
+            remove() {},
+            abort() {},
+          }
+          return sb
+        },
+        endOfStream() {},
+      }
+      setTimeout(() => (ms.listeners.sourceopen || []).forEach((h) => h()), 0)
+      return ms
+    }
+    const savedMS6 = globalThis.MediaSource
+    const savedURL6 = globalThis.URL
+    globalThis.MediaSource = MS6
+    globalThis.URL = { createObjectURL: () => 'blob:no206', revokeObjectURL() {} }
+
+    const initV6 = join(box('ftyp', ascii('isom')), box('moov', box('trak', box('mdia', mdhd(16000)))))
+    const frag1 = join(moofWithDecode(16000 * 1), box('mdat', new Uint8Array(64).fill(4)))
+    let fallback6 = null
+    const player6 = dash.create({
+      video: { currentTime: 0, paused: false, fastSeek() {}, play() {}, set src(u) {}, get src() { return '' } },
+      duration: 60,
+      horizon: 5,
+      evictBehind: 3,
+      tickMs: 100000,
+      retryDelayMs: 20,
+      tracks: {
+        video: { media: '/m?kind=video', mimeType: 'video/mp4', codecs: 'avc1.640028' },
+        audio: { media: '/m?kind=audio', mimeType: 'audio/mp4', codecs: 'mp4a.40.2' },
+      },
+      fetchFn: (url, init) => {
+        const range = String((init && init.headers && init.headers.Range) || '')
+        const isAudio = String(url).indexOf('audio') !== -1
+        if (range.indexOf('bytes=0-') === 0) {
+          const ib = isAudio ? initV6 : initV6
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => String(ib.length), has: () => true },
+            arrayBuffer: () => Promise.resolve(Uint8Array.from(ib)),
+          })
+        }
+        if (isAudio) {
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => '', has: () => true },
+            body: {
+              getReader() {
+                let done = false
+                return {
+                  read() {
+                    if (done) return Promise.resolve({ done: true })
+                    done = true
+                    return Promise.resolve({ done: false, value: Uint8Array.from(join(moofWithDecode(48000 * 1), box('mdat', new Uint8Array(32).fill(5)))) })
+                  },
+                  cancel() {},
+                }
+              },
+            },
+          })
+        }
+        // 视频轨:第一轮正常断流;续传轮一律回 200 全量(模拟不 honoring Range 的跳)
+        if (mediaRounds6 === 0) {
+          mediaRounds6 += 1
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => '', has: () => true },
+            body: {
+              getReader() {
+                let step = 0
+                return {
+                  read() {
+                    if (step === 0) {
+                      step = 1
+                      return Promise.resolve({ done: false, value: Uint8Array.from(frag1) })
+                    }
+                    return Promise.reject(new TypeError('network error'))
+                  },
+                  cancel() {},
+                }
+              },
+            },
+          })
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => '', has: () => true },
+          body: { getReader: () => ({ read: () => Promise.resolve({ done: true }), cancel() {} }) },
+        })
+      },
+      onFallback: (r) => {
+        fallback6 = r
+      },
+    })
+    let mediaRounds6 = 0
+    player6.load()
+    await sleep(600)
+    ok(
+      'non-206 resume refetch degrades instead of corrupting offsets',
+      fallback6 !== null && String(fallback6).indexOf('分轨下载中断') !== -1,
+      fallback6,
+    )
+    player6.destroy()
+    if (savedMS6 !== undefined) globalThis.MediaSource = savedMS6
+    else delete globalThis.MediaSource
+    if (savedURL6 !== undefined) globalThis.URL = savedURL6
+    else delete globalThis.URL
+  }
 }
 
 function sleep(ms) {

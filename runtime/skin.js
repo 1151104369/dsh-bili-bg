@@ -89,9 +89,13 @@
   }
   function formatTime(sec) {
     var s = Math.max(0, Math.floor(Number(sec) || 0))
-    var m = Math.floor(s / 60)
+    var h = Math.floor(s / 3600)
+    var m = Math.floor((s % 3600) / 60)
     var r = s % 60
-    return m + ':' + (r < 10 ? '0' : '') + r
+    var mm = m < 10 ? '0' + m : String(m)
+    var ss = (r < 10 ? '0' : '') + r
+    // 超过 1 小时用 h:mm:ss，否则保持 m:ss（短视频不加误导性的 0: 前缀）。
+    return h > 0 ? h + ':' + mm + ':' + ss : m + ':' + ss
   }
   function isDark() {
     try {
@@ -250,6 +254,9 @@
   var rateVal = null
   var rateButtons = []
   var progressRange = null
+  var progressPlayed = null // 已播放填充层(0→当前进度;背后的缓存数据已被配额回收,纯视觉)
+  var progressBuffered = null // 进度条里的「缓冲进度」分层（分段渲染 buffered 区间，空洞一眼可见）
+  var progressThumb = null // 自绘滑块圆点（原生 thumb 在部分内核里垂直锚定不可控，自绘保对齐）
   var progressTime = null
   var pageWrap = null
   var lastPlaybackPersist = 0
@@ -463,14 +470,20 @@
         degradeTo720p('MSE 播放出错（code ' + video.error.code + '）')
         return
       }
-      // 直连本机 HTTP 失败（跨源/端口不可达）时，回退到同源代理地址再试一次。
+      // 直连本机 HTTP 失败（跨源/端口不可达/PNA 被拦）时，回退到同源代理地址再试一次。
       if (!st.srcFallback && st.srcAbs !== '' && typeof video.src === 'string' && video.src.indexOf(st.srcAbs) !== -1) {
         st.srcFallback = true
         setStatus('直连播放失败，改用代理重试', '')
         try {
+          // 保住当前位置：换 src 会中断加载，先记住此刻进度，等 loadeddata 后由
+          // applyPendingSeek 落回去（代理可能不可 seek，届时最多回 0，也不至于静默丢位）。
+          if (isFinite(video.currentTime) && video.currentTime > 0) st.pendingSeek = video.currentTime
           video.src = st.srcRel
-          var played = video.play()
-          if (played && typeof played.catch === 'function') played.catch(noop)
+          // 不能发射后不管：之前 fire-and-forget 的 play() 在换 src 的 load 竞争里会被
+          // AbortError 静默吞掉，元素停在暂停态，之后点「播放」也总在竞争里失败。
+          // 走 tryPlay 的完整 settle 流程（含自动播放策略的静音重试）。
+          playingPending = true
+          tryPlay(!st.muted)
         } catch (e) {
           /* ignore */
         }
@@ -501,6 +514,14 @@
       return
     }
     try {
+      // 旧 MSE 元素正在被销毁/重建（src 还是 blob:）： destroyDash 的 endOfStream 会让
+      // 这个将死的元素再触发 loadeddata/canplay，绝不能把续播位置灌进去并清掉
+      // pendingSeek——否则切清晰度/换轨后 MSE ready 时拿不到目标，表现成「从头播」。
+      if (typeof video.src === 'string' && video.src.indexOf('blob:') === 0) return
+    } catch (e) {
+      /* ignore */
+    }
+    try {
       var dur = isFinite(video.duration) && video.duration > 0 ? video.duration : st.duration
       if (dur <= 0) return
       video.currentTime = Math.max(0, Math.min(target, dur))
@@ -525,6 +546,78 @@
       lastPlaybackPersist = now
       persist()
     }
+  }
+
+  /** 两个已排序 buffered 区间数组的交集：MSE 双轨下只有交集才是「真正能播」的缓冲。 */
+  function intersectRanges(a, b) {
+    var out = []
+    for (var i = 0; i < a.length; i += 1) {
+      for (var j = 0; j < b.length; j += 1) {
+        var s = a[i][0] > b[j][0] ? a[i][0] : b[j][0]
+        var e = a[i][1] < b[j][1] ? a[i][1] : b[j][1]
+        if (e - s > 0.1) out.push([s, e])
+      }
+    }
+    out.sort(function (x, y) {
+      return x[0] - y[0]
+    })
+    return out
+  }
+
+  /**
+   * 当前「可播放」的缓冲区间（秒）。
+   * MSE：video.buffered 是两条 SourceBuffer 的并集，一条轨有洞会被另一条盖住看不出；
+   * 这里改用 dash 播放器 diag 里的两轨区间求交集。单文件：直接用 video.buffered。
+   */
+  function playableBufferedRanges() {
+    var ranges = []
+    try {
+      if (video !== null && video.buffered && video.buffered.length) {
+        for (var i = 0; i < video.buffered.length; i += 1) ranges.push([video.buffered.start(i), video.buffered.end(i)])
+      }
+    } catch (e) {
+      return []
+    }
+    if (st.hdEffective && dashPlayer !== null) {
+      var d = null
+      try {
+        d = dashPlayer.diag()
+      } catch (e2) {
+        d = null
+      }
+      if (d && d.video && d.audio && d.video.ranges && d.audio.ranges) {
+        ranges = intersectRanges(d.video.ranges, d.audio.ranges)
+      }
+    }
+    return ranges
+  }
+
+  /** 把缓冲区间画进进度条底下的缓冲层（一段一个 span，空洞就是空隙）。 */
+  function renderBuffered() {
+    if (progressBuffered === null) return
+    var dur = 0
+    try {
+      dur = isFinite(video.duration) && video.duration > 0 ? video.duration : 0
+    } catch (e) {
+      /* ignore */
+    }
+    if (dur <= 0 && st.duration > 0) dur = st.duration
+    progressBuffered.textContent = ''
+    if (dur <= 0) {
+      progressBuffered.setAttribute('data-has', '0')
+      return
+    }
+    var rs = playableBufferedRanges()
+    for (var i = 0; i < rs.length; i += 1) {
+      var s = (rs[i][0] / dur) * 100
+      var e = Math.min(100, (rs[i][1] / dur) * 100)
+      if (e <= s) continue
+      var span = doc.createElement('span')
+      span.style.left = s + '%'
+      span.style.width = e - s + '%'
+      progressBuffered.appendChild(span)
+    }
+    progressBuffered.setAttribute('data-has', rs.length > 0 ? '1' : '0')
   }
 
   /** 把当前进度/时长写到进度条与时间文字。 */
@@ -552,16 +645,48 @@
     if (progressTime !== null) {
       progressTime.textContent = formatTime(cur) + ' / ' + (dur > 0 ? formatTime(dur) : '--:--')
     }
+    // 自绘圆点：位置 = 当前进度百分比，transform 居中——不依赖原生 thumb 的垂直锚定。
+    if (progressThumb !== null) {
+      if (dur > 0) {
+        var pct = Math.max(0, Math.min(100, (cur / dur) * 100))
+        // 保留两位小数即可:避免超长小数造成合成层奇怪的亚像素栅格化
+        progressThumb.style.left = Math.round(pct * 100) / 100 + '%'
+        progressThumb.setAttribute('data-has', '1')
+      } else {
+        progressThumb.setAttribute('data-has', '0')
+      }
+    }
+    // 已播放填充:0→当前进度。注意背后的缓存数据确实已被回收(evictBehind),
+    // 这一层是纯视觉,让进度条读起来是「蓝=已播 / 浅灰=已缓冲 / 深=未缓冲」。
+    if (progressPlayed !== null) {
+      if (dur > 0) {
+        progressPlayed.style.width = Math.max(0, Math.min(100, (cur / dur) * 100)) + '%'
+        progressPlayed.setAttribute('data-has', '1')
+      } else {
+        progressPlayed.style.width = '0'
+        progressPlayed.setAttribute('data-has', '0')
+      }
+    }
+    renderBuffered()
   }
 
   function showLayer() {
     if (layer === null) ensureLayer()
     if (layer === null) return
+    // 从专注隐藏态进入显示(点播放/恢复显示等):专注状态必须一并退出——
+    // 否则画面已显示、胶囊「专」还亮着、重启后又把画面藏回去,三处互相打架。
+    // 退出专注收敛在这一处,所有 showLayer 调用方(播放/切视频/专注按钮)行为一致。
+    var wasFocus = st.focusOff === true
+    if (wasFocus) st.focusOff = false
     layer.setAttribute('data-idle', '0')
     applySurface(true)
     applyBgMode()
     applyVeil()
     st.started = true
+    if (wasFocus) {
+      syncButtons()
+      persist()
+    }
   }
 
   function hideLayer() {
@@ -656,6 +781,25 @@
     if (!rel) return ''
     if (absBase && rel.charAt(0) === '/') return absBase + rel
     return rel
+  }
+
+  /**
+   * 直连 mediaBase 是否值得尝试。桌面端（dsh-app:// 页面）**永远不值得**：DSH 的
+   * Host/Origin 围栏（dsh-client-connection isTrustedApiRequest）要求请求的 Origin
+   * 必须是本监听器的 http(s) 同源、且 Sec-Fetch-Site 不得为 cross-site——dsh-app
+   * 页面发出的直连子资源请求两者都不满足，预检直接 403（加 PNA 响应头也无效，
+   * 围栏在路由 auth 之前）。只有用浏览器以 http(s) 打开 GUI（带 dsh-auth Cookie）
+   * 时直连才有意义。
+   */
+  function directBase(data) {
+    var proto = ''
+    try {
+      proto = String(global.location && global.location.protocol)
+    } catch (e) {
+      /* ignore */
+    }
+    if (proto.indexOf('http') !== 0) return ''
+    return typeof data === 'object' && data !== null && typeof data.mediaBase === 'string' ? data.mediaBase : ''
   }
 
   // 切换高清/清晰度时，video.src 会被改动；这期间的 error 事件是过渡态噪声，忽略掉。
@@ -863,7 +1007,7 @@
     }
     // 记住实际使用的 raw index（清晰度按钮据此高亮）。
     if (isFinite(Number(vt.index))) st.dashVideoIndex = Number(vt.index)
-    var absBase = typeof data.mediaBase === 'string' && data.mediaBase !== '' ? data.mediaBase : ''
+    var absBase = directBase(data)
     var vAbs = trackAbs(vt.media, absBase)
     var vRel = vt.media
     var aAbs = at ? trackAbs(at.media, absBase) : ''
@@ -902,15 +1046,17 @@
       /* ignore */
     }
     setStatus('高清缓冲中…', '')
-    // 记住本次要用的轨，供 onStatus 里写「1080P」文案。
+    // 记住本次要用的轨,供 onStatus 里写「1080P」文案。
     var usedHeight = Number(vt.height) || 0
+    st.dashHeight = usedHeight
     dashPlayer = lib.create({
       video: video,
       duration: st.duration,
       tracks: tracks,
-      // 只预缓冲前方 90s、播放点后保留 30s：B 站单条 m4s 可达数 GB，不设上限会撑爆 MSE 配额。
-      horizon: 90,
-      evictBehind: 30,
+      // 前瞻缓冲 240s、播放点后保留 60s：B 站单条 m4s 可达数 GB,不设上限会撑爆 MSE 配额;
+      // 90s 太保守(缓冲条只有一小截,断流容错也短)。720P+音频约 2.5Mbps,240s ≈ 75MB,桌面端无压力。
+      horizon: 240,
+      evictBehind: 60,
       fetchFn: function (url, init) {
         var rel = url === vAbs ? vRel : url === aAbs ? aRel : null
         // 直连 mediaBase 优先；给它一个较短的超时，卡住（CORS/端口不可达但请求挂着）
@@ -1222,8 +1368,13 @@
       var label = ''
       // st.hd 是「用户偏好」，hdFallback 只描述当前视频。偏好开但本视频回退时，
       // 用「本视频回退 720p」说明范围，避免让人以为开关被关掉了。
-      if (!st.hd) label = '720p 单文件'
-      else if (st.hdFallback && !st.hdEffective) label = '本视频回退 720p'
+      // 登录态下「关高清」也走 DASH（锁 720P 档）：单文件在转发层下不可 seek。
+      if (!st.hd) {
+        label =
+          st.loggedIn === true && st.current && st.current.hd === true
+            ? (formatLabel(st.dashHeight) || '720P') + '（DASH 分轨）'
+            : '720p 单文件'
+      } else if (st.hdFallback && !st.hdEffective) label = '本视频回退 720p'
       else if (st.hdEffective && st.current) label = (formatLabel(st.current.height) || st.current.quality || '') + ' 高清'
       else label = '高清…'
       hdStateEl.textContent = label
@@ -1312,7 +1463,15 @@
       return
     }
     var autoPlay = !(opts && opts.autoPlay === false)
-    var wantHd = opts && typeof opts.hd === 'boolean' ? opts.hd : st.hd === true
+    // wantHd：显式 hd:false = 强制单文件（降级兜底用，绝不回 MSE，避免失败循环）。
+    // 登录态下即使「高清关」也优先 DASH（qn 锁 64=720P）：720p 单文件在 dsh-app 转发层
+    // 下没有 Content-Length/Range 语义 → seekable 恒空 → 拖进度/续播位置都会被钳到 0
+    //（这正是「关高清后拖动从头、重启从头」的根因）；DASH+MSE 的 seek 走 sidx 字节
+    // 偏移，与直连/代理无关。匿名用户拿不到 DASH，仍走单文件顺序播放。
+    var forcedSingle = opts && opts.hd === false
+    var preferDash = !forcedSingle && st.loggedIn === true
+    var wantHd = forcedSingle ? false : opts && typeof opts.hd === 'boolean' ? opts.hd : st.hd === true
+    var dashQn = st.hd === true ? st.hdQuality : 64
     var pid = opts && Number(opts.pid) >= 1 ? Number(opts.pid) : (st.pid || 1)
     var query = str(input).trim()
     if (query === '') {
@@ -1320,10 +1479,10 @@
       return
     }
     st.busy = true
-    setStatus(wantHd ? '解析高清源…' : '解析中…', '')
+    setStatus(wantHd || preferDash ? '解析高清源…' : '解析中…', '')
     syncButtons()
     var playUrl = ROUTES.play + '?bvid=' + encodeURIComponent(query)
-    if (wantHd) playUrl += '&hd=1&qn=' + String(st.hdQuality)
+    if (wantHd || preferDash) playUrl += '&hd=1&qn=' + String(preferDash && !wantHd ? dashQn : st.hdQuality)
     playUrl += '&p=' + pid
     fetchJsonTimed(playUrl, { cache: 'no-store' }, 20000)
       .then(
@@ -1357,6 +1516,19 @@
             if (!defTrack || !mseSupports(defTrack.mimeType, defTrack.codecs)) {
               defRaw = st.hdQualities.length && isFinite(Number(st.hdQualities[0].index)) ? Number(st.hdQualities[0].index) : 0
             }
+            // 关高清（锁 720P 档）时：B 站对 DASH 请求可能无视 qn 返回全部分轨（从高到低），
+            // 默认 index 0 会播成 1080P、和「720P（DASH 分轨）」标签打架——这里主动选
+            // 高度 ≤720 的最高档。用户稍后在清晰度按钮里仍可自由切（setHdQuality 不受限）。
+            if (preferDash && !wantHd) {
+              var capped = null
+              for (var qi = 0; qi < st.hdQualities.length; qi += 1) {
+                if (Number(st.hdQualities[qi].height) <= 720 && mseSupports(st.hdQualities[qi].mimeType || 'video/mp4', st.hdQualities[qi].codecs)) {
+                  capped = st.hdQualities[qi]
+                  break
+                }
+              }
+              if (capped && isFinite(Number(capped.index))) defRaw = Number(capped.index)
+            }
             st.dashVideoIndex = defRaw
             st.dashAudioIndex = data.dash && isFinite(Number(data.dash.defaultAudioIndex)) ? Number(data.dash.defaultAudioIndex) : 0
             st.hdFallback = ''
@@ -1371,8 +1543,9 @@
             showLayer()
             if (layer === null) ensureLayer()
           }
-          // 走 MSE 高清：不再给 <video> 设单文件 src（那个路径拿不到 >720p）。
-          if (data.hd === true && wantHd) {
+          // 走 MSE（DASH 分轨）：登录态下全档位都走 MSE——它的 seek 走 sidx 字节偏移，
+          // 单文件在 dsh-app 转发层下没有 Range 语义、拖不动也续不了位。
+          if (data.hd === true && (wantHd || preferDash)) {
             destroyDash()
             st.hdEffective = false
             if (video !== null) {
@@ -1405,6 +1578,7 @@
           if (
             typeof data.mediaBase === 'string' &&
             data.mediaBase !== '' &&
+            directBase(data) !== '' &&
             typeof src === 'string' &&
             src.charAt(0) === '/'
           ) {
@@ -1547,7 +1721,83 @@
    * 而单曲循环/列表连播在高清下都依赖它。这里每秒检查「是否已到结尾但仍在播放状态」，
    * 需要手动收尾时触发一次 onEnded（幂等，不会重复切歌/重播）。
    */
+  var lastLiveDiag = 0
+  var lastDropped = -1
   function checkPlaybackEnd() {
+    // 缓冲进度层低频刷新：暂停时后台也会继续下载缓冲，不伴随 timeupdate。
+    // 搭这条 800ms 看门狗的顺风车（它本来就常驻），不再另开常驻定时器。
+    renderBuffered()
+    // MSE 直播遥测：每 5s 把播放器内部 diag 写进状态文件（appends/字节/停滞计数），
+    // 卡死/不播放时不用猜——直接看是哪条轨、哪个环节没动。
+    if (dashPlayer !== null && Date.now() - lastLiveDiag > 5000) {
+      lastLiveDiag = Date.now()
+      try {
+        // 圆点计算样式探针(排障用)+ 原生 thumb 的计算样式(验证双保险隐藏)
+        var probe = null
+        try {
+          var cs = doc.defaultView && doc.defaultView.getComputedStyle ? doc.defaultView.getComputedStyle(progressThumb) : null
+          var r = progressThumb.getBoundingClientRect()
+          var ncs = null
+          try {
+            ncs = doc.defaultView.getComputedStyle(progressRange, '::-webkit-slider-thumb')
+          } catch (e3) {
+            ncs = null
+          }
+          probe = {
+            cls: String(progressThumb.className),
+            radius: cs ? cs.borderRadius : null,
+            margin: cs ? cs.margin : null,
+            w: cs ? cs.width : null,
+            h: cs ? cs.height : null,
+            pos: cs ? cs.position : null,
+            left: cs ? cs.left : null,
+            bg: cs ? cs.backgroundColor : null,
+            bgImage: cs ? cs.backgroundImage : null,
+            rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+            native: ncs
+              ? { w: ncs.width, h: ncs.height, opacity: ncs.opacity, radius: ncs.borderRadius, bg: ncs.backgroundColor, appearance: ncs.webkitAppearance }
+              : 'no-cs',
+          }
+        } catch (e2) {
+          probe = { err: String(e2 && e2.message) }
+        }
+        // live 遥测合并而非覆盖:保留最近一次 fallback/fetch-fallback-rel 的 reason/phase,
+        // 否则排障关键信息 5s 后就被抹掉。
+        var prevDiag = st.hdDiag || {}
+        // 丢帧遥测:音画不同步最常见形态是「音频走实时钟、视频渲染被拖慢」——
+        // droppedVideoFrames 的增速直接暴露渲染层跟不上,与数据层(buffered)互相印证。
+        var q = null
+        var droppedNow = null
+        var droppedPerSec = null
+        try {
+          q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null
+          if (q) {
+            droppedNow = q.droppedVideoFrames
+            var dts = Date.now() - lastLiveDiag
+            if (lastDropped >= 0 && dts > 0) droppedPerSec = Math.round(((droppedNow - lastDropped) / dts) * 1000)
+            lastDropped = droppedNow
+          }
+        } catch (e4) {
+          /* ignore */
+        }
+        st.hdDiag = {
+          status: 'live',
+          reason: prevDiag.reason || '',
+          phase: prevDiag.phase || '',
+          diag: dashPlayer.diag(),
+          thumbProbe: probe,
+          frames: {
+            dropped: droppedNow,
+            total: q ? q.totalVideoFrames : null,
+            droppedPerSec: droppedPerSec,
+          },
+          at: Date.now(),
+        }
+        postState(stateBody(), false)
+      } catch (e) {
+        /* ignore */
+      }
+    }
     if (!st.playing || video === null) return
     var dur = 0
     var t = 0
@@ -2227,7 +2477,9 @@
     try {
       var init = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
       if (keepalive) init.keepalive = true
-      global.fetch(ROUTES.state, init)
+      var p = global.fetch(ROUTES.state, init)
+      // 周期性遥测在 Host 未就绪/关闭时会 reject:不接住就是持续未处理 rejection 噪声
+      if (p && typeof p.catch === 'function') p.catch(noop)
     } catch (e) {
       /* ignore */
     }
@@ -2306,9 +2558,20 @@
         if (st.resume && s.bvid) {
           st.pendingSeek = num(s.time, 0, 0, 1e9)
           var wasPlaying = s.playing === true && !st.focusOff
-          global.setTimeout(function () {
-            loadAndPlay(s.bvid, { autoPlay: wasPlaying })
-          }, 60)
+          // 启动续播必须等登录态就绪(st.authReady 由 refreshAuth 置位,auth 路由缺失/
+          // 失败也会置位,不会卡死):登录用户要走 DASH 才可 seek,否则续播位置会被
+          // 不可 seek 的单文件钳回 0——正是「重启从头」的根因。原来的固定 60ms 早于
+          // auth 响应,竞态下每次重启都踩中。
+          var resumeWhenAuthReady = function () {
+            if (!st.authReady) {
+              global.setTimeout(resumeWhenAuthReady, 80)
+              return
+            }
+            global.setTimeout(function () {
+              loadAndPlay(s.bvid, { autoPlay: wasPlaying })
+            }, 60)
+          }
+          resumeWhenAuthReady()
         }
         if (st.focusOff) setStatus('专注模式保持中（上次退出时开启），点「恢复显示」回来看', '')
       },
@@ -2736,6 +2999,9 @@
   }
 
   function syncButtons() {
+    // 互斥不变量自愈:单曲循环与列表连播在任何入口(toggle/恢复/未来新代码)都不允许
+    // 同时为真——以「列表连播」优先(与 onEnded 的收尾顺序一致)。正常流程无感。
+    if (st.loop && st.carousel) st.loop = false
     if (nowLabelEl !== null) {
       nowLabelEl.textContent = st.current ? (st.playing ? '正在播放' : '已暂停') : '未播放'
       nowLabelEl.setAttribute('data-on', st.current ? '1' : '0')
@@ -3608,12 +3874,21 @@
     pageWrap.setAttribute('hidden', '')
     topArea.appendChild(pageWrap)
 
-    // 进度条（可拖动）
+    // 进度条（可拖动 + 缓冲进度分层）。
+    // 缓冲层画在滑轨底下（分段 span，一段 buffered 一个 span）：哪里没缓冲（空洞）一眼可见，
+    // 缓冲卡住/断流能直接从进度条上看出来，不用翻状态排查。
     var progRow = el('div', 'dsbili-row')
     var progHead = el('div', 'dsbili-rowhead')
     progHead.appendChild(el('span', null, '进度'))
     progressTime = el('span', 'dsbili-valued', '0:00 / 0:00')
     progHead.appendChild(progressTime)
+    var progressWrap = el('div', 'dsbili-progress')
+    progressPlayed = el('div', 'dsbili-played') // 已播放填充(数据已被配额回收,纯视觉)
+    progressWrap.appendChild(progressPlayed)
+    progressBuffered = el('div', 'dsbili-buffered')
+    progressWrap.appendChild(progressBuffered)
+    progressThumb = el('div', 'dsbili-thumb')
+    progressWrap.appendChild(progressThumb)
     progressRange = el('input', 'dsbili-range')
     progressRange.id = 'dsbili-progress'
     progressRange.type = 'range'
@@ -3629,15 +3904,33 @@
       var target = Number(progressRange.value)
       if (!isFinite(target)) return
       st.seekTarget = target
+      // 拖动中自绘圆点直接跟随手指/鼠标（不等 seeked，否则会往回弹）。
+      if (progressThumb !== null) {
+        var dragDur = 0
+        try {
+          dragDur = isFinite(video.duration) && video.duration > 0 ? video.duration : 0
+        } catch (e) {
+          /* ignore */
+        }
+        if (dragDur <= 0 && st.duration > 0) dragDur = st.duration
+        if (dragDur > 0) {
+          progressThumb.style.left = Math.max(0, Math.min(100, (target / dragDur) * 100)) + '%'
+          progressThumb.setAttribute('data-has', '1')
+        }
+      }
       // 高清（MSE）：拖动过程中**不要**每次都做两轨对称 seek —— 一次拖动会触发几十个
       // input 事件，连续 flush/重填会互相打架，表现为拖动后莫名回退 720p 或状态错乱。
       // 这里只更新文案，松手（endSeek）时再一次性 seek。
       if (!(st.hdEffective && dashPlayer !== null)) {
         // 单文件：直接改 currentTime 很便宜，浏览器自己处理连续变化。
-        try {
-          video.currentTime = target
-        } catch (e) {
-          /* ignore */
+        // 但 seekable 为空（匿名 720p 经 dsh-app 转发层，无 Range 语义）时赋值会被
+        // 钳到 0 → 表现成「一拖就从头」；此时只更新文案不碰 currentTime。
+        if (seekableEnd() > 0) {
+          try {
+            video.currentTime = target
+          } catch (e) {
+            /* ignore */
+          }
         }
       }
       if (progressTime !== null) {
@@ -3650,6 +3943,15 @@
         progressTime.textContent = formatTime(target) + ' / ' + (dur > 0 ? formatTime(dur) : '--:--')
       }
     })
+    /** video 当前可 seek 的终点（0 = 完全不可 seek，拖动只会被钳回 0）。 */
+    function seekableEnd() {
+      try {
+        if (video !== null && video.seekable && video.seekable.length > 0) return video.seekable.end(video.seekable.length - 1)
+      } catch (e) {
+        /* ignore */
+      }
+      return 0
+    }
     function endSeek(force) {
       var wasDragging = st.progressDragging === true
       if (!wasDragging && force !== true) return
@@ -3660,10 +3962,15 @@
         if (st.hdEffective && dashPlayer !== null) {
           dashPlayer.seek(target)
         } else if (video !== null) {
-          try {
-            video.currentTime = target
-          } catch (e) {
-            /* ignore */
+          // 不可 seek 的源（匿名 720p 单文件经转发层）不赋值：赋值会被钳回 0 重头播。
+          if (seekableEnd() > 0) {
+            try {
+              video.currentTime = target
+            } catch (e) {
+              /* ignore */
+            }
+          } else {
+            setStatus('这个播放源不支持拖动进度（登录后走 DASH 分轨即可）', 'error')
           }
         }
       }
@@ -3681,8 +3988,9 @@
     progressRange.addEventListener('change', function () {
       endSeek(true)
     })
+    progressWrap.appendChild(progressRange)
     progRow.appendChild(progHead)
-    progRow.appendChild(progressRange)
+    progRow.appendChild(progressWrap)
     pane('play').appendChild(progRow)
 
     // 登录后高清：开关 + 分轨清晰度（未登录/无分轨时降级展示，但开关仍在）。

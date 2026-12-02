@@ -695,6 +695,114 @@ body:not([data-ds-dark-theme]) .dsbili-range {
   background: rgba(20, 30, 45, 0.16);
 }
 
+/* 进度条：滑轨 + 底下的缓冲进度分层（分段渲染 buffered 区间，空洞即空隙）。
+   缓冲层在滑轨层之下，range 的轨道变透明让底下的缓冲色透出来；层都是
+   pointer-events:none，拖动不受影响。 */
+.dsbili-progress {
+  position: relative;
+  height: 5px;
+  margin: 4px 0 0;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.2);
+}
+
+body:not([data-ds-dark-theme]) .dsbili-progress {
+  background: rgba(20, 30, 45, 0.16);
+}
+
+.dsbili-buffered {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: 3px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.dsbili-buffered span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.42);
+}
+
+body:not([data-ds-dark-theme]) .dsbili-buffered span {
+  background: rgba(20, 30, 45, 0.26);
+}
+
+/* 已播放填充:0→当前进度。播放点之后的旧缓存会被 MSE 配额回收(evictBehind 30s),
+   所以圆点左侧没有缓冲数据是**设计如此**——这层只负责视觉语义(蓝=已播)。 */
+.dsbili-played {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 0;
+  border-radius: 3px;
+  background: rgba(127, 192, 255, 0.5);
+  pointer-events: none;
+}
+
+body:not([data-ds-dark-theme]) .dsbili-played {
+  background: rgba(38, 108, 202, 0.4);
+}
+
+/* 自绘滑块圆点：绝对定位 + transform 双向居中，位置由 skin.js 按播放进度精确写
+   style.left。原生 thumb 的垂直锚定在不同内核里不可控（一直偏低），这里把它隐掉，
+   但输入框保留完整交互（拖动/键盘）。 */
+.dsbili-thumb {
+  position: absolute;
+  top: 50%;
+  width: 13px;
+  height: 13px;
+  /* 不用 transform 居中：transform 会把元素拆成独立合成层，配合小数 left 在部分
+     内核里栅格化时 border-radius 被拉伸/压扁（实测画成方角椭圆）。margin 负值
+     居中走普通绘制路径。 */
+  margin: -6.5px 0 0 -6.5px;
+  /* 圆形改用 SVG 背景绘制:即使 border-radius 被内核渲染 bug 吃掉,圆也在背景图里,
+     不可能再变方。 */
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 13 13'%3E%3Ccircle cx='6.5' cy='6.5' r='6.5' fill='%237fc0ff'/%3E%3C/svg%3E");
+  background-size: 13px 13px;
+  background-repeat: no-repeat;
+  background-position: center;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.dsbili-thumb[data-has='0'] {
+  display: none;
+}
+
+.dsbili-progress .dsbili-range {
+  /* 绝对定位铺满容器:input 是行内元素,常规流里会按文本基线对齐,整体沉到可见条
+     下方(点击热区与可见条错位)。铺满后与缓冲层/圆点逐像素重合。 */
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 1;
+  height: auto;
+  margin: 0;
+  background: transparent;
+}
+
+.dsbili-progress .dsbili-range::-webkit-slider-thumb {
+  /* 双保险隐藏:opacity 万一被内核忽略,零尺寸也保证它绝不以方块/压扁形态出现;
+     输入框本身的指针交互(拖动/点击定位)不受影响。 */
+  opacity: 0;
+  width: 0;
+  height: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
 .dsbili-range::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;

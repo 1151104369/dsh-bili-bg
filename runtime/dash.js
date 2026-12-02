@@ -312,6 +312,7 @@
     var i = 0
     var skip = 0
     var MAX_BOX = 512 * 1024 * 1024
+    var total = 0 // 已完整解析并交给 onBox 的累计字节数（自上次 reset 起）
 
     function trim() {
       if (i <= 0) return
@@ -354,6 +355,7 @@
         var type = String.fromCharCode(buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7])
         if (!isBoxType(type)) {
           i += 1
+          total += 1 // resync 逐字节滑过也要计入 total:续传偏移必须推进到下一个 box 头
           trim()
           continue
         }
@@ -370,6 +372,7 @@
         }
         if (size < header || size > MAX_BOX) {
           i += 8
+          total += 8 // 非法头跳过同样计入 total(续传偏移一致性)
           trim()
           continue
         }
@@ -384,6 +387,7 @@
           /* 回调异常不影响后续切分 */
         }
         i += size
+        total += size
         trim()
       }
     }
@@ -393,6 +397,12 @@
         buf = new Uint8Array(0)
         i = 0
         skip = 0
+        total = 0
+      },
+      /** 自本次流起点（reset 那一刻）起，已完整解析的累计字节数。续传用：该偏移一定
+       * 落在「下一条完整 box 的起点」上——之前收到的 box 都已交给回调，半截的已丢弃。 */
+      consumedBytes: function () {
+        return total
       },
     }
   }
@@ -603,11 +613,16 @@
     var onSeeked = typeof opts.onSeeked === 'function' ? opts.onSeeked : noop
     var horizon = Number(opts.horizon) || 180
     var evictBehind = Number(opts.evictBehind) || 60
+    // 停滞看门狗/重试参数(可注入,单测用快值):stallMs=无字节判停滞阈值,
+    // retryDelayMs=重拉前等待,tickMs=看门狗轮询周期(与 evict 共用定时器)。
+    var stallMs = Number(opts.stallMs) > 0 ? Number(opts.stallMs) : 20000
+    var retryDelayMs = Number(opts.retryDelayMs) > 0 ? Number(opts.retryDelayMs) : 700
+    var tickMs = Number(opts.tickMs) > 0 ? Number(opts.tickMs) : 5000
 
     var destroyed = false
     var mediaSource = null
     var objectUrl = null
-    var state = {} // kind -> {sb, initBytes, initEnd, timescale, scan, segIndex, appendQueue, appendBusy, bytesFetched, totalBytes, reader, fetchActive, firstAppend, drainResolvers}
+    var state = {} // kind -> {sb, initBytes, initEnd, timescale, scan, segIndex, appendQueue, appendBusy, bytesFetched, totalBytes, reader, firstAppend, drainResolvers}
     var order = ['video', 'audio']
     var pendingSeek = null
     var evictTimer = null
@@ -744,7 +759,7 @@
           bytesFetched: 0,
           totalBytes: 0,
           reader: null,
-          fetchActive: false,
+          fetchToken: 0,
           firstAppend: false,
           triedOpen: false,
         }
@@ -988,7 +1003,6 @@
       if (destroyed) return Promise.resolve()
       var token = (ts.fetchToken || 0) + 1
       ts.fetchToken = token
-      ts.fetchActive = true
       ts.lastFetchFrom = fromOffset
       return fetchOnce(ts.spec.media, {
         cache: 'no-store',
@@ -1004,12 +1018,21 @@
             return
           }
           if (!res || !res.ok) throw new Error('http ' + (res && res.status))
+          // 从文件中间续传时,响应**必须**是 206:某一跳若对 Range 回 200 全量,
+          // boxer 会从文件头重新解析但基准偏移还是旧值——segIndex/续传偏移整体错位,
+          // ftyp/moov 也会被追加进已初始化的 SourceBuffer 造成 decode error。
+          // 与其带着错误基准"续传",不如按失败走重试/降级。
+          var fromOffset = ts.lastFetchFrom || 0
+          if (fromOffset > (ts.initEnd || 0) && res.status !== 206) {
+            throw new Error('http ' + res.status + '（续传未获 206，偏移基准不可靠）')
+          }
           if (res.headers && res.headers.get) {
             var cl = Number(res.headers.get('content-length'))
             if (isFinite(cl)) ts.totalBytes = fromOffset + cl
           }
-          if (res.body && typeof res.body.getReader === 'function') {
+              if (res.body && typeof res.body.getReader === 'function') {
             ts.reader = res.body.getReader()
+            ts.lastBytesAt = Date.now() // 停滞看门狗：从建流起计时，20s 无首字节也算停滞
             return pumpReader(ts, token)
           }
           // 没有流式 body（代理兜底）→ 一次读完
@@ -1024,9 +1047,10 @@
           })
         })
         .catch(function (e) {
-          // 被后续 seek 顶替掉的请求失败不算真失败
+          // 被后续 seek 顶替掉的请求失败不算真失败；真正的连接失败也走原地续传
+          //（给 CDN 抖动/DNS 抽风一次自愈机会，连续无进展才降级）。
           if (destroyed || ts.fetchToken !== token) return
-          fail('分轨下载失败：' + msgOf(e))
+          resumeTrackStream(ts, token, msgOf(e))
         })
     }
 
@@ -1051,6 +1075,68 @@
       })
     }
 
+    /**
+     * 流式拉取中断后的**原地续传**：从「下一条完整 box 的起点」重新拉取该轨，
+     * 而不是像以前那样一断就整场降级 720p。长视频播几十分钟，CDN/代理/转发层
+     * 任何一跳断流都可能发生；播放头手里还有 ~horizon 秒缓冲，有充足时间重连。
+     *
+     * 续传点 = 本次流起点(lastFetchFrom) + boxer 已完整解析的字节数：
+     *   · 之前收到的 box 都已组装成完整 fragment append（不重复）；
+     *   · 断流时半截的 fragment 从未 append 过，从它的 moof 起点重下（时间轴无空洞）。
+     * 每有一次新字节进来就清零计数：只有「连续 N 次拉不到任何新数据」才真正降级。
+     */
+    function resumeTrackStream(ts, token, reason) {
+      if (destroyed || ts.fetchToken !== token) return
+      if ((ts.streamRetries || 0) >= 5) {
+        fail('分轨下载中断：' + reason)
+        return
+      }
+      global.setTimeout(function () {
+        // 计数在真正开始重拉时才自增:期间若被 seek/停滞看门狗顶替(token 变化),
+        // 这次调度作废,不应污染计数。
+        if (destroyed || ts.fetchToken !== token) return
+        ts.streamRetries = (ts.streamRetries || 0) + 1
+        var resume = (ts.lastFetchFrom || 0) + (ts.boxer ? ts.boxer.consumedBytes() : 0)
+        resetScanner(ts, resume)
+        if (ts.boxer) ts.boxer.reset() // 丢掉半截 fragment，新流从同一偏移重新解析
+        startTrackFetch(ts, resume)
+      }, retryDelayMs)
+    }
+
+    /**
+     * 拉流**停滞**看门狗：连接不报错也不吐数据（CDN 半死、代理挂住）时，reader.read()
+     * 会永远悬着——缓冲耗尽后画面就冻住，而 error/续传路径永远不会被触发。
+     * 在「预期有数据」（正在 read、不在背压等待）却 lastBytesAt 超过 20s 没有任何字节时，
+     * 掐掉连接走原地续传；连续 3 次停滞（约 1 分钟完全无数据）才真正降级。
+     * 由 scheduleEvict 的 5s 定时器顺带调用，不新增常驻定时器。
+     */
+    function checkStreamStall() {
+      if (destroyed) return
+      var now = Date.now()
+      for (var i = 0; i < order.length; i += 1) {
+        var ts = state[order[i]]
+        if (!ts || !ts.reader || ts.expectingData !== true) continue
+        if (!ts.lastBytesAt || now - ts.lastBytesAt <= stallMs) continue
+        ts.stallCount = (ts.stallCount || 0) + 1
+        if (ts.stallCount > 3) {
+          fail('分轨停滞（' + Math.round((now - ts.lastBytesAt) / 1000) + 's 无数据）')
+          return
+        }
+        // 令牌 +1：让悬着的旧读循环全部作废（其 rejection 走 stale 被忽略，不误报）。
+        ts.fetchToken = (ts.fetchToken || 0) + 1
+        // 挂死的 body 流必须显式 cancel,否则 Chromium 会一直持有这条僵尸连接
+        // (反复停滞会累积多条,持续耗内存/带宽)。
+        try {
+          if (ts.reader && ts.reader.cancel) ts.reader.cancel()
+        } catch (e) {
+          /* ignore */
+        }
+        ts.reader = null
+        ts.expectingData = false
+        resumeTrackStream(ts, ts.fetchToken, '停滞无数据')
+      }
+    }
+
     function pumpReader(ts, token) {
       function stale() {
         return destroyed || ts.fetchToken !== token || !ts.reader
@@ -1064,9 +1150,12 @@
         var anchor = pendingSeek !== null ? pendingSeek : currentTime()
         var endAt = bufferedRangeEndAt(ts, anchor)
         if (isFinite(endAt) && endAt - anchor > horizon) {
+          // 背压等待：此时没有在途 read，不该计入停滞看门狗。
+          ts.expectingData = false
           global.setTimeout(step, 700)
           return
         }
+        ts.expectingData = true
         ts.reader.read().then(
           function (r) {
             if (stale()) return
@@ -1081,9 +1170,14 @@
             whenAppendsSettled(ts).then(step)
           },
           function (e) {
-            // 被后续 seek 取消/顶替的读循环，其 rejection 不应触发降级
+            // 被后续 seek 取消/顶替的读循环，其 rejection 不应触发降级；
+            // 真正的断流走原地续传：有新字节就清零计数，连续拉不到才降级。
             if (stale()) return
-            fail('分轨下载中断：' + msgOf(e))
+            // 先把死流的句柄/期望位清掉:否则 5s tick 会把这条已死流再判一次停滞
+            // (会计被污染,fail 阈值提前),停滞看门狗也可能对着旧 reader 操作。
+            ts.reader = null
+            ts.expectingData = false
+            resumeTrackStream(ts, token, msgOf(e))
           },
         )
       }
@@ -1094,6 +1188,10 @@
     function feedChunk(ts, bytes) {
       if (destroyed || !bytes || bytes.length === 0) return
       ts.bytesFetched += bytes.length
+      // 有新字节进来就清零续传计数：只有「连续拉不到任何新数据」才累计到降级阈值。
+      ts.streamRetries = 0
+      ts.stallCount = 0
+      ts.lastBytesAt = Date.now() // 停滞看门狗的活性心跳
       try {
         ts.scan.feed(bytes) // 建 moof 时间索引（seek 用）
       } catch (e) {
@@ -1201,8 +1299,9 @@
           evictTimer = null
           return
         }
+        checkStreamStall() // 停滞看门狗：暂停时拉流挂死也要能自愈，不挑播放状态
         if (video && !video.paused) evictSymmetrically()
-      }, 5000)
+      }, tickMs)
     }
 
     // ── seek ──
@@ -1304,7 +1403,6 @@
       }
       ts.reader = null
       ts.fetchToken = (ts.fetchToken || 0) + 1
-      ts.fetchActive = false
       ts.appendQueue = []
       ts.readDone = false
       // 丢弃未组装完的 fragment，保证下一次 append 一定从完整 fragment 边界开始。
@@ -1414,18 +1512,38 @@
         for (var i = 0; i < order.length; i += 1) {
           var ts = state[order[i]]
           if (!ts) continue
+          var ranges = []
+          var b = bufferedOf(ts)
+          if (b) {
+            for (var r = 0; r < b.length; r += 1) {
+              try {
+                ranges.push([b.start(r), b.end(r)])
+              } catch (e) {
+                /* ignore */
+              }
+            }
+          }
           out[ts.kind] = {
             appends: ts.appendCount || 0,
             lastAppend: ts.lastAppend || null,
             lastFetchFrom: ts.lastFetchFrom || 0,
             bytesFetched: ts.bytesFetched || 0,
             bufferedEnd: bufferedEnd(ts),
+            // 完整的 buffered 区间列表 [[start,end],...]——上层进度条用两轨交集画缓冲层。
+            ranges: ranges,
             initEnd: ts.initEnd,
             sidx: ts.sidx ? ts.sidx.entries.length : 0,
+            // 停滞看门狗遥测:期望数据/最近字节年龄/停滞与重连计数(排障用)。
+            expecting: ts.expectingData === true,
+            bytesIdleMs: ts.lastBytesAt ? Date.now() - ts.lastBytesAt : null,
+            stalls: ts.stallCount || 0,
+            retries: ts.streamRetries || 0,
+            reader: ts.reader ? 1 : 0,
           }
         }
         out.pendingSeek = pendingSeek
         out.seeking = seeking
+        out.libVersion = '1.0.1'
         return out
       },
       play: function () {
@@ -1468,7 +1586,7 @@
   }
 
   global.__DSH_BILI_DASH__ = {
-    version: '1.0.0',
+    version: '1.0.1',
     supported: function () {
       try {
         return typeof global.MediaSource === 'function' && !!(global.URL && typeof global.URL.createObjectURL === 'function')

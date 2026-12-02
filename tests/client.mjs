@@ -404,8 +404,16 @@ ok('settings pane has opacity/veil', !!settingsPane && hasText(settingsPane, '�
 ok('queue pane has source switcher + list', !!queuePane && hasText(queuePane, '首页推荐'))
 // 播放页顺序：控制按钮(暂停/上一支/下一支) 在进度条**上面**；音量滑动条在进度条下面
 const playKids = playPane ? playPane.children : []
+const hasDescendantId = (node, id) => {
+  for (const child of node.children || []) {
+    if (child.id === id) return true
+    if (hasDescendantId(child, id)) return true
+  }
+  return false
+}
 const idxControls = playKids.findIndex((c) => (c.children || []).some((x) => x.textContent === '⏭ 下一支'))
-const idxProgress = playKids.findIndex((c) => (c.children || []).some((x) => x.id === 'dsbili-progress'))
+// 进度条行：进度 range 包在缓冲层容器（dsbili-progress）里，深搜 id
+const idxProgress = playKids.findIndex((c) => hasDescendantId(c, 'dsbili-progress'))
 const idxVolume = playKids.findIndex((c) => (c.children || []).some((x) => String(x.className || '').includes('dsbili-range') && hasText(c, '音量')))
 ok('layout: play controls above progress', idxControls >= 0 && idxProgress > idxControls, { idxControls, idxProgress })
 ok('layout: volume slider right below progress', idxVolume > idxProgress, { idxProgress, idxVolume })
@@ -649,8 +657,11 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   let hdAuth = { loggedIn: true, account: { uname: 'HD测试', mid: 8 } }
   // 模拟「服务端说拿不到高清」：hd=1 仍返回 hd:false + fallback + 可播单文件
   let hdServerFallback = false
+  // 记录每次 /play 请求 URL(断言关高清=锁 720P 档的 qn)
+  const hdPlayUrls = []
   function hdFetch(url, opts) {
     const u = String(url)
+    if (u.includes('/play')) hdPlayUrls.push(u)
     let payload = {}
     if (u.includes('/auth/status')) payload = { ok: true, ...hdAuth }
     else if (u.includes('/state')) {
@@ -735,7 +746,8 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
     setInterval,
     clearInterval,
     console,
-    location: { search: '' },
+    // http(s) 页面语境：直连 mediaBase 允许尝试（dsh-app:// 页面会被 Host 围栏 403，直连仅浏览器模式有效）
+    location: { search: '', protocol: 'http:' },
     __DSH_BILI_BG__: window.__DSH_BILI_BG__,
     __DSH_BILI_DASH__: fakeDashLib,
   }
@@ -804,20 +816,24 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
       hdDlBody.quality.qn === 80,
     hdDlBody && hdDlBody.quality,
   )
-  // 关闭高清 → 立即回 720p 单文件，不白屏
+  // 关闭高清（登录态）→ 锁 720P 档继续走 DASH/MSE：单文件经 dsh-app 转发层没有
+  // Range 语义（seekable 恒空，拖进度/续播位置都会被钳到 0），不再回退单文件。
   playerCalls.length = 0
+  hdPlayUrls.length = 0
   hdApi.hd()
   await new Promise((r) => setTimeout(r, 120))
   ok('hd off after toggle', hdApi.state.hd === false)
-  const hdOffVideo = findById(hdDoc.body, 'dsbili-video')
-  const offSrc = hdOffVideo ? String(hdOffVideo.src) : ''
+  ok('hd off requests qn=64 (lock 720p)', hdPlayUrls.length > 0 && hdPlayUrls[hdPlayUrls.length - 1].indexOf('qn=64') !== -1, hdPlayUrls)
+  // B 站可能无视 qn 返回全部分轨(从高到低):关高清必须主动选高度≤720 的最高档
+  // (stub 列表里 idx=3 = 720P avc1),而不是默认 index 0(1080P)。
+  const offLoad = playerCalls.filter((c) => c.kind === 'load' && c.tracks && c.tracks.video).pop()
   ok(
-    'single-file src reattached after hd off (no blank)',
-    !!hdOffVideo && offSrc.indexOf('kind=video') === -1 && offSrc.indexOf('/dsh-bili/media') !== -1,
-    offSrc,
+    'hd off picks the 720p track (idx=3), not default 1080p',
+    !!offLoad && offLoad.tracks.video.media.indexOf('idx=3') !== -1,
+    offLoad && offLoad.tracks.video.media,
   )
-  ok('dash player destroyed when hd off', playerCalls.some((c) => c.kind === 'destroy'))
-  ok('hd no longer effective after off', hdApi.state.hdEffective === false)
+  ok('hd off re-uses DASH player (destroy then load)', playerCalls.some((c) => c.kind === 'destroy') && playerCalls.some((c) => c.kind === 'load' && c.tracks && c.tracks.video))
+  ok('hd off stays MSE effective (720p dash, seekable)', hdApi.state.hdEffective === true)
   // MSE 不可用（__DSH_BILI_DASH__ 缺失，模拟不支持 MSE 的内核）→ 开高清也不白屏，落到 720p 单文件
   hdWin.__DSH_BILI_DASH__ = null
   hdApi.hd()

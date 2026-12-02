@@ -1,6 +1,6 @@
 {
   "name": "dsh-bili-bg",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "把 B 站视频当作可控的全屏背景，边工作边看：BV 号/链接即播，支持登录高清、分P、弹幕、宅舞区、下载与连播。",
   "type": "module",
   "main": "index.js",
