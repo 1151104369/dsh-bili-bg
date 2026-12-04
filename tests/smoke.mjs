@@ -20,7 +20,7 @@ process.env.DSH_BILI_NO_DIALOG = '1'
 const { apply, VERSION } = await import('../index.js')
 const { qrPng, qrMatrix } = await import('../lib/qr.js')
 const { parsePoll, saveAuth } = await import('../lib/auth.js')
-const { pickDashTracks, findFfmpeg, expandDir } = await import('../lib/download.js')
+const { pickDashTracks, findFfmpeg, expandDir, createDownloader } = await import('../lib/download.js')
 const { listDirs, rootsForPlatform } = await import('../lib/browse.js')
 const { extractTarEntry } = await import('../lib/ffmpeg.js')
 
@@ -423,6 +423,88 @@ if (shortestCancel && shortestCancel.bvid) {
     headers: { 'Sec-Fetch-Site': 'cross-site' },
   })
   ok('browse blocks cross-site requests', cross.status === 403, cross.status)
+}
+
+// ⑤'''' 断点续传：本地服务器第一次「下到 100KB 就掐连接」，客户端应带 Range 续传把文件补完。
+// 对应的线上问题是「大视频下载失败: aborted」——CDN 中途断流且没有重试。
+{
+  const TOTAL = 300 * 1024
+  const body = Buffer.alloc(TOTAL)
+  for (let i = 0; i < TOTAL; i += 1) body[i] = i % 251
+  const ranges = []
+  let flakyHits = 0
+  const flaky = http.createServer((req, res) => {
+    flakyHits += 1
+    const range = String(req.headers.range || '')
+    ranges.push(range)
+    const m = /bytes=(\d+)-/.exec(range)
+    if (!m) {
+      // 第一次：只发 100KB 就断开连接（模拟 CDN 掐流）
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(TOTAL) })
+      res.write(body.subarray(0, 100 * 1024))
+      setTimeout(() => {
+        try {
+          res.destroy()
+        } catch {
+          /* ignore */
+        }
+      }, 30)
+      return
+    }
+    const from = Number(m[1])
+    if (from >= TOTAL) {
+      res.writeHead(416)
+      res.end()
+      return
+    }
+    res.writeHead(206, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(TOTAL - from),
+      'Content-Range': `bytes ${from}-${TOTAL - 1}/${TOTAL}`,
+      'Accept-Ranges': 'bytes',
+    })
+    res.end(body.subarray(from))
+  })
+  await new Promise((r) => flaky.listen(0, '127.0.0.1', r))
+  const flakyPort = flaky.address().port
+  const resumeDest = path.join(TMP_HOME, 'resume.bin')
+  const dlTest = createDownloader(TMP_HOME)
+  try {
+    await dlTest._downloadFileForTest(`http://127.0.0.1:${flakyPort}/big.bin`, resumeDest)
+    const got = fsx.readFileSync(resumeDest)
+    ok('resume after aborted connection completes the file', got.length === TOTAL && Buffer.compare(got, body) === 0, got.length)
+    ok('resume retried the request', flakyHits >= 2, flakyHits)
+    ok('resume sent a Range header on retry', ranges.some((r) => /^bytes=\d+-/.test(r)), ranges)
+  } catch (e) {
+    ok('resume after aborted connection completes the file', false, e && e.message)
+  }
+
+  // 一直掐流的服务器：重试到上限后要给可读错误（不是裸的 "aborted"）
+  let alwaysHits = 0
+  const always = http.createServer((req, res) => {
+    alwaysHits += 1
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(TOTAL) })
+    res.write(body.subarray(0, 8 * 1024))
+    setTimeout(() => {
+      try {
+        res.destroy()
+      } catch {
+        /* ignore */
+      }
+    }, 20)
+  })
+  await new Promise((r) => always.listen(0, '127.0.0.1', r))
+  const alwaysDest = path.join(TMP_HOME, 'always.bin')
+  let alwaysErr = null
+  try {
+    await dlTest._downloadFileForTest(`http://127.0.0.1:${always.address().port}/x.bin`, alwaysDest)
+  } catch (e) {
+    alwaysErr = e
+  }
+  ok('always-aborting server surfaces a readable error', !!alwaysErr && /连接被中断/.test(String(alwaysErr.message)), alwaysErr && alwaysErr.message)
+  ok('always-aborting server was retried several times', alwaysHits >= 3, alwaysHits)
+  flaky.close()
+  always.close()
 }
 
 if (shortestCancel && shortestCancel.bvid) {
