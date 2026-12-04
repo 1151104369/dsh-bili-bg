@@ -506,6 +506,35 @@ const dlText3 = dlStatusEl ? String(dlStatusEl.textContent) : ''
 ok('mid-download cancel acknowledged', dlText3.includes('已取消下载'), dlText3)
 ok('download button restored after cancel', dlBtn.textContent === '⬇ 下载当前' && dlBtn.disabled === false)
 
+// ── 只下音频：按钮 → 请求带 mode=audio → 状态行说音频/m4a → 运行中禁用 ──
+const audioBtn = findById(document.body, 'dsbili-dl-audio-btn')
+ok('audio-only button rendered', !!audioBtn && String(audioBtn.textContent).includes('只下音频'), audioBtn && audioBtn.textContent)
+ok('audio-only button enabled when a video is loaded', !!audioBtn && audioBtn.disabled === false)
+downloadBodies.length = 0
+audioBtn.emit('click')
+const audioPending = dlStatusEl ? String(dlStatusEl.textContent) : ''
+ok('audio-only pending status mentions 音频 + m4a', /音频/.test(audioPending) && /m4a/.test(audioPending), audioPending)
+await new Promise((r) => setTimeout(r, 80))
+ok('audio-only request carries mode=audio', !!downloadBodies[0] && downloadBodies[0].mode === 'audio', downloadBodies[0] && downloadBodies[0].mode)
+ok(
+  'audio-only request still carries the current quality',
+  !!downloadBodies[0] && !!downloadBodies[0].quality && typeof downloadBodies[0].quality.mode === 'string',
+  downloadBodies[0] && downloadBodies[0].quality,
+)
+ok('audio button disabled while running', !!audioBtn && audioBtn.disabled === true)
+ok('main button becomes cancel while audio runs', dlBtn.textContent === '✕ 取消下载', dlBtn.textContent)
+api.download() // 再点主按钮 = 取消
+await new Promise((r) => setTimeout(r, 60))
+ok('audio cancel restores both buttons', dlBtn.textContent === '⬇ 下载当前' && audioBtn.disabled === false)
+
+// 视频下载请求应明确带 mode=video（宿主据此区分，不靠猜）
+downloadBodies.length = 0
+api.download()
+await new Promise((r) => setTimeout(r, 80))
+ok('video download request carries mode=video', !!downloadBodies[0] && downloadBodies[0].mode === 'video', downloadBodies[0] && downloadBodies[0].mode)
+api.download()
+await new Promise((r) => setTimeout(r, 60))
+
 // 未登录：默认来源应为「热门」
 ok('default source popular when logged out', api.state.source === 'popular', api.state.source)
 
@@ -1212,6 +1241,51 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   dirApi.downloadDir.clear()
   ok('api clear resets to asking', dirApi.state.downloadDir === '' && dirApi.state.downloadAsk === true)
   dirApi.teardown()
+}
+
+// ── 重启恢复：持久化的「保存目录 / 每次询问」要同步到控件，不只是那行文案 ──
+// 曾经只调 syncDirLine：重启后「每次询问」明明是关的，复选框还打着勾、按钮全是灰的。
+{
+  const doc = makeDocument()
+  function rsFetch(url, opts) {
+    const u = String(url)
+    const method = opts && opts.method
+    let payload = {}
+    if (u.includes('/auth/status')) payload = { ok: true, loggedIn: false }
+    else if (u.includes('/state')) {
+      payload = method === 'POST' ? { ok: true } : { ok: true, state: { downloadAsk: false, downloadDir: 'F:/Videos' } }
+    } else if (u.includes('/downloads')) payload = { ok: true, list: [], dir: 'F:/Downloads', dialog: true }
+    else if (u.includes('/queue')) payload = { ok: true, list: [] }
+    else payload = { ok: true }
+    return Promise.resolve({ json: () => Promise.resolve(payload) })
+  }
+  const win = {
+    document: doc,
+    fetch: rsFetch,
+    setTimeout,
+    clearTimeout,
+    MutationObserver: undefined,
+    setInterval,
+    clearInterval,
+    console,
+    location: { search: '' },
+    __DSH_BILI_BG__: window.__DSH_BILI_BG__,
+  }
+  win.window = win
+  win.globalThis = win
+  const runner = new Function('window', 'document', 'fetch', 'setTimeout', 'clearTimeout', 'console', code + '\nreturn window.__DSH_BILI_BG_API__;')
+  const rsApi = runner(win, doc, rsFetch, setTimeout, clearTimeout, console)
+  await new Promise((r) => setTimeout(r, 150))
+  const rsAsk = findById(doc.body, 'dsbili-dl-ask')
+  const rsInput = findById(doc.body, 'dsbili-dl-dir-input')
+  const rsPick = findById(doc.body, 'dsbili-dl-dir-pick')
+  const rsSave = findById(doc.body, 'dsbili-dl-dir-save')
+  const rsLine = findByClass(doc.body, 'dsbili-dl-dir')
+  ok('restored ask=false unchecks the checkbox', !!rsAsk && rsAsk.checked === false, rsAsk && rsAsk.checked)
+  ok('restored dir fills the input', !!rsInput && String(rsInput.value) === 'F:/Videos', rsInput && rsInput.value)
+  ok('restored ask=false enables input + pick + save', !!rsInput && rsInput.disabled === false && rsPick.disabled === false && rsSave.disabled === false)
+  ok('restored dir shown in the summary', !!rsLine && String(rsLine.textContent).includes('F:/Videos'), rsLine && rsLine.textContent)
+  rsApi.teardown()
 }
 
 // ── 计划第五项：分P / 纯氛围静音墙纸 / 弹幕（新功能冒烟） ──

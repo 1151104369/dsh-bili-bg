@@ -274,6 +274,8 @@
   var qrPollTimer = null
   var qrPollTries = 0
   var dlBtn = null
+  // 「只下音频」按钮（m4a，不画视频轨）
+  var dlAudioBtn = null
   var dlStatusEl = null
   var dlDirEl = null
   var dlDir = ''
@@ -2593,7 +2595,9 @@
         applyWallpaper()
         applyVeil()
         // 恢复出下载保存目录后，面板里那行「保存位置」要跟着变（含自定义/默认标记）。
-        syncDirLine()
+        // 必须走 renderDirControls：只调 syncDirLine 的话复选框和按钮会停在默认态
+        // （重启后「每次询问」明明是关的，按钮却还是灰的）。
+        renderDirControls()
         // 来源策略可能依赖登录态（已登录默认首页推荐），两者都就绪后再定一次。
         applyDefaultSource()
         // 启动续播：只要记过视频就恢复它（含「暂停时退出」的情况）——上次在播就自动播，
@@ -2727,8 +2731,15 @@
     if (dlDirInput !== null) {
       dlDirInput.disabled = ask
       dlDirInput.setAttribute('data-dim', ask ? '1' : '0')
-      // 用户正在输入时别覆盖（ask 切到开、或框里本来就是空的才回填）
-      if (ask || String(dlDirInput.value == null ? '' : dlDirInput.value) === '') dlDirInput.value = eff
+      // 输入框跟着「已保存的目录」走；**只有用户正在里面打字时**才别覆盖，
+      // 否则恢复/切换后框里会显示宿主默认目录（点保存反而会把自定义目录改掉）。
+      var typing = false
+      try {
+        typing = !!doc && doc.activeElement === dlDirInput
+      } catch (e) {
+        typing = false
+      }
+      if (ask || !typing) dlDirInput.value = eff
     }
     if (dlDirPickBtn !== null) {
       dlDirPickBtn.disabled = ask || !browseRoute()
@@ -3164,7 +3175,7 @@
 
   function renderDownloadTask(t) {
     if (!t) return
-    var tag = t.height ? String(t.height) + 'P' : ''
+    var tag = t.quality === 'audio' ? '音频' : t.height ? String(t.height) + 'P' : ''
     var status = String(t.status || '')
     if (status === 'done') {
       dlStageStatus = ''
@@ -3199,6 +3210,10 @@
       // 合轨是本地 ffmpeg -c copy，通常 1~2 秒；超过几秒要看得出是在等它，而不是面板没刷新。
       var ms = stageSeconds('muxing')
       setDownloadLine('合轨中（ffmpeg -c copy）…' + (tag ? ' ' + tag : '') + (ms >= 3 ? ' 已等待 ' + ms + ' 秒' : ''), '')
+    } else if (status === 'extracting') {
+      // 只下音频但视频没有独立音轨：整段 mp4 下完后用 ffmpeg 抽音轨
+      var xs = stageSeconds('extracting')
+      setDownloadLine('提取音频中（ffmpeg）…' + (xs >= 3 ? ' 已等待 ' + xs + ' 秒' : ''), '')
     } else {
       dlStageStatus = ''
       dlStageAt = 0
@@ -3287,7 +3302,12 @@
     )
   }
 
-  function startDownloadCurrent() {
+  /**
+   * 下载当前视频。
+   * @param {'video'|'audio'} [mode] 'audio' = 只下音频（.m4a，不画视频轨）
+   */
+  function startDownloadCurrent(mode) {
+    var audioOnly = mode === 'audio'
     if (!dlAvailable()) {
       setDownloadLine('当前环境不支持下载', 'error')
       return
@@ -3302,12 +3322,14 @@
       return
     }
     if (dlBtn !== null) dlBtn.disabled = true
+    if (dlAudioBtn !== null) dlAudioBtn.disabled = true
     dlPrev = { at: 0, received: 0 } // 重置速度基准，避免沿用上一次下载的数字
     dlSpeed = 0
     dlStageStatus = ''
     dlStageAt = 0
     // 按当前正在播放的画质下载：高清（MSE）时把分轨索引/高度带给宿主，
     // 宿主会按该清晰度取 DASH 分轨（有 ffmpeg 则合轨成单 mp4，否则分别存视频/音频轨）。
+    // 只下音频时画质参数只影响取哪条音轨，宿主不关心视频轨。
     var quality = { mode: st.hdEffective && dashPlayer !== null ? 'hd' : 'single' }
     if (quality.mode === 'hd') {
       quality.videoIndex = st.dashVideoIndex
@@ -3323,14 +3345,21 @@
     // 勾了「每次询问」→ 不传 dir（走系统「另存为」；没桌面时由宿主自动存默认目录）；
     // 否则用记住的目录直接落盘，不弹任何窗口。
     var saveDir = st.downloadAsk === true ? '' : String(st.downloadDir || '').trim()
-    var qTag = quality.height ? '（' + quality.height + 'P）' : ''
-    if (saveDir) setDownloadLine('保存到 ' + saveDir + '…' + qTag, '')
-    else if (!dlDialog) setDownloadLine('正在保存到 ' + (dlDir || '默认下载目录') + '…' + qTag, '')
-    else setDownloadLine('请在弹出的窗口选择保存位置…' + qTag, '')
+    var qTag = audioOnly ? '（.m4a 音频）' : quality.height ? '（' + quality.height + 'P）' : ''
+    var what = audioOnly ? '音频' : ''
+    if (saveDir) setDownloadLine('保存' + what + '到 ' + saveDir + '…' + qTag, '')
+    else if (!dlDialog) setDownloadLine(what + '正在保存到 ' + (dlDir || '默认下载目录') + '…' + qTag, '')
+    else setDownloadLine('请在弹出的窗口选择' + what + '保存位置…' + qTag, '')
     fetchJson(ROUTES.download.create, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bvid: st.current.bvid, pid: st.pid || 1, quality: quality, dir: saveDir }),
+      body: JSON.stringify({
+        bvid: st.current.bvid,
+        pid: st.pid || 1,
+        quality: quality,
+        dir: saveDir,
+        mode: audioOnly ? 'audio' : 'video',
+      }),
     }).then(
       function (data) {
         if (!data || data.ok !== true) {
@@ -3391,15 +3420,21 @@
   }
 
   function syncDownloadButton() {
-    if (dlBtn === null) return
-    // 有任务在跑 → 按钮变「取消」；否则是「下载当前」。
-    if (dlTaskId) {
-      dlBtn.textContent = '✕ 取消下载'
-      dlBtn.disabled = !dlAvailable()
-      return
+    var avail = dlAvailable() && !!st.current
+    // 有任务在跑 → 主按钮变「取消」，音频按钮禁用；否则两个都能点。
+    if (dlBtn !== null) {
+      if (dlTaskId) {
+        dlBtn.textContent = '✕ 取消下载'
+        dlBtn.disabled = !dlAvailable()
+      } else {
+        dlBtn.textContent = '⬇ 下载当前'
+        dlBtn.disabled = !avail
+      }
     }
-    dlBtn.textContent = '⬇ 下载当前'
-    dlBtn.disabled = !dlAvailable() || !st.current
+    if (dlAudioBtn !== null) {
+      dlAudioBtn.textContent = '🎵 只下音频'
+      dlAudioBtn.disabled = !!dlTaskId || !avail
+    }
   }
 
   function updateNow() {
@@ -4450,11 +4485,23 @@
     dlHead.appendChild(dlDirEl)
     dlBtn = el('button', 'dsbili-btn', '⬇ 下载当前')
     dlBtn.id = 'dsbili-dl-btn'
-    dlBtn.addEventListener('click', startDownloadCurrent)
+    dlBtn.addEventListener('click', function () {
+      startDownloadCurrent('video')
+    })
+    // 只下音频：直接取 DASH 音轨存成 .m4a（拿不到音轨时宿主用 ffmpeg 从整段 mp4 抽）
+    dlAudioBtn = el('button', 'dsbili-btn dsbili-dl-audiobtn', '🎵 只下音频')
+    dlAudioBtn.id = 'dsbili-dl-audio-btn'
+    dlAudioBtn.setAttribute('title', '只保存音轨为 .m4a（不下载视频画面，适合听播客/音乐/讲座）')
+    dlAudioBtn.addEventListener('click', function () {
+      startDownloadCurrent('audio')
+    })
+    var dlBtnRow = el('div', 'dsbili-dl-btnrow')
+    dlBtnRow.appendChild(dlBtn)
+    dlBtnRow.appendChild(dlAudioBtn)
     dlStatusEl = el('div', 'dsbili-status dsbili-dl-status', '未开始')
     dlStatusEl.setAttribute('data-level', '')
     dlRow.appendChild(dlHead)
-    dlRow.appendChild(dlBtn)
+    dlRow.appendChild(dlBtnRow)
 
     // 保存位置：标签 + 输入框 + 「每次询问」复选框 + [选择目录][保存] + 页面内目录树。
     // 设一次并记住 → 之后下载直接落盘，**不再弹系统「另存为」**（Web / Linux 无头靠它）。
@@ -5061,6 +5108,10 @@
         if (panelSetTab) panelSetTab(id)
       },
       download: startDownloadCurrent,
+      // 只下音频（等价于点面板里的「🎵 只下音频」）
+      downloadAudio: function () {
+        startDownloadCurrent('audio')
+      },
       auth: {
         refresh: refreshAuth,
         startQr: startQrLogin,

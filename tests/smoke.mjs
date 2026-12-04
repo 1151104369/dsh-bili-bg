@@ -374,6 +374,28 @@ if (shortestCancel && shortestCancel.bvid) {
     relDir.ok === false && typeof relDir.error === 'string' && relDir.error.includes('绝对路径'),
     relDir.error,
   )
+
+  // 只下音频：路径应为 .m4a，quality=audio（取消掉，别真下整段）
+  const audioDir = path.join(TMP_HOME, 'audio-out')
+  const audioDl = await (
+    await fetch(base + '/dsh-bili/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bvid: shortestCancel.bvid, mode: 'audio', dir: audioDir }),
+    })
+  ).json()
+  ok(
+    'audio-only download resolves an .m4a in the chosen dir',
+    audioDl.ok === true &&
+      audioDl.task &&
+      audioDl.task.quality === 'audio' &&
+      /\.m4a$/.test(String(audioDl.task.path)) &&
+      String(audioDl.task.path).startsWith(audioDir),
+    audioDl.ok ? audioDl.task.path : audioDl.error,
+  )
+  if (audioDl.ok === true && audioDl.id) {
+    await fetch(base + '/dsh-bili/download?id=' + encodeURIComponent(audioDl.id), { method: 'DELETE' })
+  }
 } else {
   console.log('SKIP download-dir e2e（拿不到热门列表）')
 }

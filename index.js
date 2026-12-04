@@ -53,7 +53,7 @@ export const name = 'dsh-bili-bg'
 export const inject = []
 
 /** 与 package.json 的 version 保持一致。 */
-export const VERSION = '0.12.1'
+export const VERSION = '0.13.0'
 
 const CONFIG_ROUTE = `${ROUTE_PREFIX}/config.json`
 const PLAY_ROUTE = `${ROUTE_PREFIX}/play`
@@ -558,15 +558,22 @@ export function apply(ctx) {
                     .startDownload(body.bvid.trim(), {
                       pid: Number(body.pid) || undefined,
                       quality,
+                      // 只下音频（m4a）：宿主直接取 DASH 音频轨，拿不到就用 ffmpeg 从整段 mp4 抽
+                      mode: typeof body.mode === 'string' ? body.mode : '',
                       // 面板里记住的保存目录：有这个就直接落盘，不弹「另存为」
                       //（Web 模式 / Linux 无头环境看不到对话框，只能靠它）。
                       dir: typeof body.dir === 'string' ? body.dir.trim() : '',
                       decide: async (info) => {
                         if (explicitDir && explicitName) return path.join(explicitDir, explicitName)
                         if (noDialog) return ''
-                        const picked = await pickSavePath(info.defaultDir, info.filename, (child) => {
-                          dialogChild = child
-                        })
+                        const picked = await pickSavePath(
+                          info.defaultDir,
+                          info.filename,
+                          (child) => {
+                            dialogChild = child
+                          },
+                          { audio: info.audio === true },
+                        )
                         if (picked === null) return '' // 弹不出保存框 → 回退默认目录自动保存
                         if (picked === '') return 'cancelled' // 用户点了取消
                         return picked
