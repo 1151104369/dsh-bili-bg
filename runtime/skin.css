@@ -912,8 +912,190 @@ body:not([data-ds-dark-theme]) .dsbili-item:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  direction: rtl; /* 太长时优先保留尾部（目录名更有信息量） */
+  /* 同上：不用 direction:rtl（会把 F:\ 排成乱序），尾部优先显示由 elidePath 处理 */
+  direction: ltr;
   text-align: left;
+}
+
+/* 用户自己设过保存目录时稍微提亮，和「默认目录」区分开 */
+.dsbili-dl-dir[data-custom='1'] {
+  opacity: 0.85;
+}
+
+/* ─────────── 保存位置：标签 + 输入框 + 「每次询问」复选框 + 选择/保存 + 目录树 ───────────
+ * 目录树是纯页面内组件（不弹系统对话框），Web 模式 / Linux 无头环境也能挑路径。
+ * 这里的规则必须排在 `.dsbili-dlrow .dsbili-btn { width: 100% }` 之后，
+ * 否则「选择目录/保存」会被拉成通栏。 */
+.dsbili-dl-dirblock {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dsbili-dl-dirhead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dsbili-dl-dirlabel {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  opacity: 0.6;
+  white-space: nowrap;
+}
+
+.dsbili-dl-dirinput {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 8px;
+  font-size: 10.5px;
+}
+
+.dsbili-dl-dirinput[data-dim='1'] {
+  opacity: 0.45;
+}
+
+/* 「选择目录 / 保存」这类并排小按钮：别被 .dsbili-dlrow .dsbili-btn 的通栏宽度带走。
+ * 注意必须用同样 2 个类的选择器，否则压不过上面那条 width:100%（之前就是这样
+ * 把整行撑到 554px、按钮跑到面板外面去了）。 */
+.dsbili-dlrow .dsbili-dl-dirbtn,
+.dsbili-dlrow .dsbili-dl-treebtn {
+  width: auto;
+  flex: 0 0 auto;
+}
+
+.dsbili-dl-dirbtn {
+  padding: 4px 8px;
+  font-size: 10.5px;
+}
+
+/* 树里的目录行：占满整行、超长名字出省略号（不撑破面板）。
+ * flex 必须是 0 0 auto：列表是 132px 高的纵向 flex，允许收缩的话
+ * 一进到子目录（条目一多）每行就被压成 10px 高、字全被裁掉。 */
+.dsbili-dlrow .dsbili-dl-treerow {
+  width: 100%;
+  max-width: 100%;
+  flex: 0 0 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+}
+
+.dsbili-dl-askrow {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  opacity: 0.75;
+  cursor: pointer;
+  user-select: none;
+}
+
+.dsbili-checkbox {
+  width: 12px;
+  height: 12px;
+  margin: 0;
+  cursor: pointer;
+  accent-color: #5aa0e6;
+}
+
+.dsbili-dl-tree {
+  display: none;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.dsbili-dl-tree[data-open='1'] {
+  display: flex;
+}
+
+body:not([data-ds-dark-theme]) .dsbili-dl-tree {
+  background: rgba(20, 30, 45, 0.04);
+  border-color: rgba(20, 30, 45, 0.12);
+}
+
+.dsbili-dl-treehead {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+}
+
+.dsbili-dl-treenav {
+  display: flex;
+  gap: 5px;
+}
+
+.dsbili-dl-treepath {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 10px;
+  opacity: 0.7;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  /* 别用 direction:rtl 来实现「保留尾部」——那会把 F:\Downloads 这类路径
+     按 bidi 规则重排成 "\F…" 这种看不懂的样子；尾部截断在 JS 里做。 */
+  direction: ltr;
+  text-align: left;
+}
+
+.dsbili-dl-treebtn {
+  width: auto;
+  flex: 0 0 auto;
+  padding: 3px 7px;
+  font-size: 10px;
+  white-space: nowrap;
+  border-radius: 6px;
+}
+
+.dsbili-dl-treelist {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  /* 5 行左右 + 自带滚动条：再高会把树自己的「用这个目录/关闭」顶出面板可视区，
+     得不偿失（用户还得滚面板才能点）。 */
+  max-height: 132px;
+  overflow: auto;
+}
+
+.dsbili-dl-treerow {
+  justify-content: flex-start;
+  text-align: left;
+  padding: 4px 7px;
+  font-size: 11px;
+  border-radius: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dsbili-dl-treeempty {
+  padding: 4px 6px;
+  font-size: 10.5px;
+  opacity: 0.55;
+  white-space: normal;
+}
+
+.dsbili-dl-treefoot {
+  display: flex;
+  gap: 5px;
+}
+
+/* 路径校验提示：没内容时完全不占高度 */
+.dsbili-dl-dirhint {
+  min-height: 0;
+  font-size: 10.5px;
+}
+
+.dsbili-dl-dirhint:empty {
+  display: none;
 }
 
 /* ── 顶部常驻区（账号 + 视频详情）+ 扫码浮层 + 音量行静音图标 ── */

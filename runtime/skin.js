@@ -48,6 +48,8 @@
         create: str(cfg.download.create),
         status: str(cfg.download.status),
         list: str(cfg.download.list),
+        // 目录树（页面内选保存路径）；旧宿主没有这条路由 → 前端禁用「选择目录」
+        browse: str(cfg.download.browse),
       }
     : null
   ROUTES.ffmpeg = isObj(cfg.ffmpeg)
@@ -146,6 +148,11 @@
     panelPos: null,
     // 面板标签页：play | queue | account | download | settings
     tab: 'play',
+    // 下载保存目录（面板里自己设的，持久化）。空 = 用宿主的默认目录。
+    downloadDir: '',
+    // 每次下载都询问保存位置（默认开，与旧行为一致）：勾上就用系统「另存为」，
+    // 不勾就用上面记住的目录直接落盘（Web / Linux 无头环境靠这条）。
+    downloadAsk: true,
     queue: [],
     index: -1,
     current: null,
@@ -270,6 +277,25 @@
   var dlStatusEl = null
   var dlDirEl = null
   var dlDir = ''
+  // 宿主会不会弹系统「另存为」：Linux / Web 无头 / DSH_BILI_NO_DIALOG=1 时不会，
+  // 文案不能写死成「请在弹出的窗口选择保存位置」。
+  var dlDialog = true
+  // 保存位置控件：标签 + 输入框 + 「每次询问」复选框 + 选择/保存 + 目录树
+  var dlAskInput = null
+  var dlDirInput = null
+  var dlDirPickBtn = null
+  var dlDirSaveBtn = null
+  var dlTreeEl = null
+  var dlDirHintEl = null
+  // 目录树浏览状态（只在内存里，不落盘）
+  var dlTreeOpen = false
+  var dlTreeLoading = false
+  var dlTreePath = ''
+  var dlTreeParent = null
+  var dlTreeRoots = []
+  var dlTreeDirs = []
+  var dlTreeError = ''
+  var dlTreeTruncated = false
   var dlTaskId = null
   var dlTimer = null
   // ffmpeg（高清下载自动合轨）：状态行 + 一键下载按钮
@@ -279,6 +305,14 @@
   var ffmpegInfo = null
   // 上一次轮询的 {时间, 已下载字节}，用来估算下载速度。
   var dlPrev = { at: 0, received: 0 }
+  // 最近一次真实增长算出的速度：字节不再增长时沿用，避免速度在状态行里一闪就没。
+  var dlSpeed = 0
+  // 当前阶段（queued/muxing）的进入时间，用来显示「已等待 N 秒」——真卡住时能和 UI 冻结区分开。
+  var dlStageStatus = ''
+  var dlStageAt = 0
+  // 下载中/合轨中的轮询间隔（ms）：下载很快时 1s 一拉几乎看不到进度，轮询要更密。
+  var DL_POLL_MS = 350
+  var DL_MUX_POLL_MS = 700
   // 登录后高清：MSE 播放器句柄 + 面板里的画质控件（隐藏时可能为 null）。
   var dashPlayer = null
   var hdBtn = null
@@ -2445,6 +2479,10 @@
       panelPos: st.panelPos || null,
       tab: st.tab,
       resume: st.resume,
+      // 下载保存目录（面板里设过的自定义目录，下次启动继续用，不再弹「另存为」）。
+      downloadDir: st.downloadDir || '',
+      // 是否每次下载都询问保存位置（复选框状态）。
+      downloadAsk: st.downloadAsk === true,
       // 高清开关与清晰度选择要跨重启记住（登录态下才生效）。
       hd: st.hd === true,
       hdQuality: st.hdQuality,
@@ -2529,6 +2567,10 @@
         if (typeof s.preserveBg === 'boolean') st.preserveBg = s.preserveBg
         st.rate = num(s.rate, st.rate, 0.25, 4)
         st.resume = s.resume !== false
+        // 下载保存目录：记住用户设过的路径，下载时直接落盘（不再弹「另存为」）。
+        st.downloadDir = typeof s.downloadDir === 'string' ? s.downloadDir.trim() : ''
+        // 「每次询问」默认开（旧行为）；设过目录的老状态里没有这个键 → 若已有目录，视为不再询问。
+        st.downloadAsk = typeof s.downloadAsk === 'boolean' ? s.downloadAsk : st.downloadDir === ''
         // 高清偏好恢复。
         st.hd = s.hd === true
         st.hdQuality = num(s.hdQuality, st.hdQuality, 1, 999)
@@ -2550,6 +2592,8 @@
         syncControls()
         applyWallpaper()
         applyVeil()
+        // 恢复出下载保存目录后，面板里那行「保存位置」要跟着变（含自定义/默认标记）。
+        syncDirLine()
         // 来源策略可能依赖登录态（已登录默认首页推荐），两者都就绪后再定一次。
         applyDefaultSource()
         // 启动续播：只要记过视频就恢复它（含「暂停时退出」的情况）——上次在播就自动播，
@@ -2603,20 +2647,316 @@
     }
   }
 
-  /** 拉一次宿主解析出的「保存目录」并显示（首次打开面板时）。 */
+  /** 当前实际会用到的保存目录：面板里设过的优先，否则宿主默认目录。 */
+  function effectiveDownloadDir() {
+    return String(st.downloadDir || dlDir || '')
+  }
+
+  /** 宿主是否支持目录树浏览（旧宿主没有 browse 路由）。 */
+  function browseRoute() {
+    return ROUTES.download && ROUTES.download.browse ? ROUTES.download.browse : ''
+  }
+
+  /**
+   * 渲染下载区顶部的「当前生效说明」小字：
+   *   每次询问 → 「每次询问」/「自动保存到默认目录」（无桌面环境不弹框）；
+   *   否则 → 记住的目录路径。
+   */
+  function syncDirLine() {
+    var ask = st.downloadAsk === true
+    var eff = effectiveDownloadDir()
+    var fallback = dlDir || '默认目录'
+    var custom = !ask && String(st.downloadDir || '') !== ''
+    if (dlDirEl !== null) {
+      // 勾着「每次询问」时这条路径不会被用到：会弹框就说「每次询问」；
+      // 不会弹框（Linux/WSL/Web 无头）就实话实说会存到宿主的默认目录。
+      var shown = ask ? (dlDialog ? '每次询问' : fallback) : eff || '（默认）'
+      dlDirEl.textContent = elidePath(shown, 30)
+      dlDirEl.setAttribute('data-custom', custom ? '1' : '0')
+      dlDirEl.setAttribute(
+        'title',
+        shown +
+          '\n' +
+          (ask
+            ? dlDialog
+              ? '每次下载都会弹「另存为」询问保存位置；取消勾选「每次询问保存位置」就会直接用下面记住的目录'
+              : '当前环境不会弹「另存为」：每次下载自动保存到这里（去下面设一个目录也行）'
+            : '下载直接保存到：' + shown + '（不再弹「另存为」）'),
+      )
+    }
+  }
+
+  /** 拉一次宿主保存目录 + 是否弹「另存为」的能力位（首次打开面板时/切目录后）。 */
   function loadDownloadDir() {
-    if (!ROUTES.download || !ROUTES.download.list || dlDir) return
-    fetchJson(ROUTES.download.list, { cache: 'no-store' }).then(
+    if (!ROUTES.download || !ROUTES.download.list) return
+    fetchJson(ROUTES.download.list, { cache: 'no-store' }).then(function (data) {
+      if (!data || data.ok !== true) return
+      if (data.dir) dlDir = String(data.dir)
+      if (typeof data.dialog === 'boolean') dlDialog = data.dialog
+      renderDirControls()
+    }, noop)
+  }
+
+  /** 看起来像绝对路径（宿主侧还会再严格校验一次）。 */
+  function looksAbsoluteDir(s) {
+    var v = String(s || '').trim()
+    if (!v) return false
+    if (v === '~' || (v.charAt(0) === '~' && (v.charAt(1) === '/' || v.charAt(1) === '\\'))) return true
+    if (/^[A-Za-z]:[\\/]/.test(v)) return true
+    if (v.charAt(0) === '/') return true
+    if (/^%[^%]+%/.test(v) || v.charAt(0) === '$') return true
+    return false
+  }
+
+  function setDirHint(text, level) {
+    if (dlDirHintEl !== null) {
+      dlDirHintEl.textContent = text || ''
+      dlDirHintEl.setAttribute('data-level', level || '')
+    }
+  }
+
+  /**
+   * 按当前状态刷新保存位置控件：
+   *   - 勾了「每次询问」→ 输入框/选择/保存 置灰（这条路径此刻不会被用到）；
+   *   - 否则显示记住的目录（没有就显示宿主默认目录）。
+   */
+  function renderDirControls() {
+    var ask = st.downloadAsk === true
+    var eff = effectiveDownloadDir()
+    if (dlAskInput !== null) dlAskInput.checked = ask
+    if (dlDirInput !== null) {
+      dlDirInput.disabled = ask
+      dlDirInput.setAttribute('data-dim', ask ? '1' : '0')
+      // 用户正在输入时别覆盖（ask 切到开、或框里本来就是空的才回填）
+      if (ask || String(dlDirInput.value == null ? '' : dlDirInput.value) === '') dlDirInput.value = eff
+    }
+    if (dlDirPickBtn !== null) {
+      dlDirPickBtn.disabled = ask || !browseRoute()
+      dlDirPickBtn.setAttribute('title', browseRoute() ? '在页面里挑一个目录（不用系统对话框，Web/Linux 也能用）' : '当前宿主不支持页面内浏览目录，直接在上面的框里填绝对路径')
+    }
+    if (dlDirSaveBtn !== null) dlDirSaveBtn.disabled = ask
+    if (ask) closeDirTree()
+    syncDirLine()
+  }
+
+  /** 校验输入框 → 绝对路径；非法返回 null（已经给出提示）。 */
+  function dirFromInput() {
+    var v = ''
+    try {
+      v = String(dlDirInput && dlDirInput.value != null ? dlDirInput.value : '').trim()
+    } catch (e) {
+      v = ''
+    }
+    if (v !== '' && !looksAbsoluteDir(v)) {
+      setDirHint('需要绝对路径，例如 F:\\Downloads\\视频 或 ~/Videos', 'error')
+      return null
+    }
+    return v
+  }
+
+  /** 点「保存」：把输入框里的目录记住并立刻生效（之后下载不再询问）。 */
+  function saveDownloadSettings() {
+    var v = dirFromInput()
+    if (v === null) return false
+    if (dlDirInput !== null) dlDirInput.value = v
+    st.downloadDir = v
+    if (v) st.downloadAsk = false // 设了目录就是要用它，自动取消「每次询问」
+    persist()
+    setDirHint('', '')
+    renderDirControls()
+    if (v) setDownloadLine('保存位置已设为：' + v + '（之后下载不再弹「另存为」）', 'ok')
+    else
+      setDownloadLine(
+        dlDialog ? '未设置保存位置：每次下载都会询问' : '未设置保存位置：下载会自动保存到 ' + (dlDir || '默认目录'),
+        'ok',
+      )
+    return true
+  }
+
+  /** 给 API/自动化用的直接赋值：'' = 清空并回到「每次询问」。 */
+  function commitDownloadDir(value) {
+    var v = String(value === null || value === undefined ? '' : value).trim()
+    if (v !== '' && !looksAbsoluteDir(v)) {
+      setDirHint('需要绝对路径，例如 F:\\Downloads\\视频 或 ~/Videos', 'error')
+      return false
+    }
+    if (dlDirInput !== null) dlDirInput.value = v
+    st.downloadDir = v
+    st.downloadAsk = v === ''
+    persist()
+    setDirHint('', '')
+    renderDirControls()
+    if (v) setDownloadLine('保存位置已设为：' + v + '（之后下载不再弹「另存为」）', 'ok')
+    else if (dlDialog) setDownloadLine('已恢复：每次下载时询问保存位置', 'ok')
+    else setDownloadLine('已恢复：自动保存到 ' + (dlDir || '默认下载目录'), 'ok')
+    return true
+  }
+
+  // ────────────────────── 目录树（页面内选路径，不弹系统对话框） ──────────────────────
+
+  function openDirTree() {
+    if (dlTreeEl === null) return
+    if (!browseRoute()) {
+      setDirHint('当前宿主不支持页面内浏览目录，直接在上面的框里填绝对路径', 'error')
+      return
+    }
+    dlTreeOpen = true
+    dlTreeEl.setAttribute('data-open', '1')
+    setDirHint('', '')
+    var start = ''
+    try {
+      start = String(dlDirInput && dlDirInput.value != null ? dlDirInput.value : '').trim()
+    } catch (e) {
+      start = ''
+    }
+    browseDir(start || effectiveDownloadDir())
+  }
+
+  function closeDirTree() {
+    dlTreeOpen = false
+    if (dlTreeEl !== null) dlTreeEl.setAttribute('data-open', '0')
+  }
+
+  function toggleDirTree() {
+    if (dlTreeOpen) closeDirTree()
+    else openDirTree()
+  }
+
+  /** 拉一层目录（p 为空 → 返回浏览起点）。 */
+  function browseDir(p) {
+    var r = browseRoute()
+    dlTreeLoading = true
+    dlTreeError = ''
+    renderDirTree()
+    if (!r) {
+      dlTreeLoading = false
+      dlTreeError = '当前宿主不支持页面内浏览目录'
+      renderDirTree()
+      return
+    }
+    fetchJson(r + '?path=' + encodeURIComponent(p || ''), { cache: 'no-store' }).then(
       function (data) {
-        if (!data || data.ok !== true || !data.dir) return
-        dlDir = String(data.dir)
-        if (dlDirEl !== null) {
-          dlDirEl.textContent = dlDir
-          dlDirEl.setAttribute('title', '下载保存目录：' + dlDir)
+        dlTreeLoading = false
+        if (!dlTreeOpen || dlTreeEl === null) return // 用户已经关掉了：丢弃过期响应
+        if (!data || data.ok !== true) {
+          dlTreeError = (data && data.error) || '列目录失败'
+          renderDirTree()
+          return
         }
+        dlTreePath = String(data.path || '')
+        dlTreeParent = data.parent ? String(data.parent) : null
+        dlTreeRoots = Array.isArray(data.roots) ? data.roots : []
+        dlTreeDirs = Array.isArray(data.dirs) ? data.dirs : []
+        dlTreeError = data.error ? String(data.error) : ''
+        dlTreeTruncated = data.truncated === true
+        renderDirTree()
       },
-      noop,
+      function (error) {
+        dlTreeLoading = false
+        if (!dlTreeOpen || dlTreeEl === null) return
+        dlTreeError = '列目录失败：' + (error && error.message ? error.message : error)
+        renderDirTree()
+      },
     )
+  }
+
+  /** 树里的一行（按钮，键盘也能点）。 */
+  function treeRow(label, cls, onClick, disabled) {
+    var b = el('button', 'dsbili-btn dsbili-dl-treebtn ' + cls, label)
+    if (disabled) b.disabled = true
+    b.addEventListener('click', onClick)
+    return b
+  }
+
+  /** 重建目录树 DOM（每次导航都重画，结构简单不容易出错）。 */
+  function renderDirTree() {
+    if (dlTreeEl === null) return
+    dlTreeEl.textContent = ''
+
+    var head = el('div', 'dsbili-dl-treehead')
+    var nav = el('div', 'dsbili-dl-treenav')
+    var upBtn = treeRow('↑ 上级', 'dsbili-dl-treeup', function () {
+      if (dlTreeParent) browseDir(dlTreeParent)
+    }, !dlTreeParent || dlTreeLoading)
+    upBtn.id = 'dsbili-dl-tree-up'
+    nav.appendChild(upBtn)
+    var rootsBtn = treeRow('⌂ 起点', 'dsbili-dl-treeroots', function () {
+      browseDir('')
+    }, dlTreeLoading)
+    rootsBtn.id = 'dsbili-dl-tree-roots'
+    nav.appendChild(rootsBtn)
+    head.appendChild(nav)
+    // 当前路径单独占一行：按钮行 + 长路径挤在一起谁也看不清
+    var pathEl = el('span', 'dsbili-dl-treepath', elidePath(dlTreePath, 44) || '选择起点')
+    pathEl.setAttribute('title', dlTreePath || '')
+    head.appendChild(pathEl)
+    dlTreeEl.appendChild(head)
+
+    var list = el('div', 'dsbili-dl-treelist')
+    if (dlTreeLoading) {
+      list.appendChild(el('div', 'dsbili-dl-treeempty', '读取中…'))
+    } else {
+      // 提示（如「该目录还不存在，已跳到最近上级」）不挡住下面的可浏览列表
+      if (dlTreeError) list.appendChild(el('div', 'dsbili-dl-treeempty', dlTreeError))
+      if (!dlTreePath) {
+        if (!dlTreeRoots.length) {
+          if (!dlTreeError) list.appendChild(el('div', 'dsbili-dl-treeempty', '没有可浏览的起点'))
+        }
+        for (var i = 0; i < dlTreeRoots.length; i += 1) {
+          list.appendChild(dirTreeRow(dlTreeRoots[i], '🗂 '))
+        }
+      } else if (dlTreeDirs.length) {
+        for (var j = 0; j < dlTreeDirs.length; j += 1) {
+          list.appendChild(dirTreeRow(dlTreeDirs[j], '📁 '))
+        }
+      } else if (!dlTreeError) {
+        list.appendChild(el('div', 'dsbili-dl-treeempty', '这个目录下没有子目录'))
+      }
+      if (dlTreeTruncated) list.appendChild(el('div', 'dsbili-dl-treeempty', '目录太多，只显示前 400 项'))
+    }
+    dlTreeEl.appendChild(list)
+
+    var foot = el('div', 'dsbili-dl-treefoot')
+    var useBtn = treeRow('✓ 用这个目录', 'dsbili-dl-treeuse', function () {
+      useTreeDir()
+    }, !dlTreePath || dlTreeLoading)
+    useBtn.id = 'dsbili-dl-tree-use'
+    foot.appendChild(useBtn)
+    var closeBtn = treeRow('关闭', 'dsbili-dl-treeclose', closeDirTree)
+    closeBtn.id = 'dsbili-dl-tree-close'
+    foot.appendChild(closeBtn)
+    dlTreeEl.appendChild(foot)
+  }
+
+  /** 树里一个目录项：点一下进入（点根目录项则从该根开始）。 */
+  function dirTreeRow(item, icon) {
+    var p = String((item && item.path) || '')
+    var name = String((item && item.name) || p)
+    var row = treeRow(icon + name, 'dsbili-dl-treerow', function () {
+      browseDir(p)
+    })
+    row.setAttribute('data-path', p)
+    row.setAttribute('title', p)
+    return row
+  }
+
+  /** 「用这个目录」：填进输入框并立刻保存（不用再点一次保存）。 */
+  function useTreeDir() {
+    if (!dlTreePath) return
+    if (dlDirInput !== null) dlDirInput.value = dlTreePath
+    closeDirTree()
+    saveDownloadSettings()
+  }
+
+  /**
+   * 路径太长时只显示尾部（前面加省略号）。比 CSS 的 direction:rtl 靠谱——
+   * 那个会把 `F:\Downloads` 按 bidi 规则重排成 `\F…`，看着像乱码。
+   */
+  function elidePath(p, max) {
+    var s = String(p === null || p === undefined ? '' : p)
+    var n = Number(max) > 8 ? Number(max) : 30
+    if (s.length <= n) return s
+    return '…' + s.slice(s.length - (n - 1))
   }
 
   /** 取路径里的文件名（兼容 / 与 \）。 */
@@ -2656,15 +2996,27 @@
     var received = Number(t && t.received) || 0
     var total = Number(t && t.total) || 0
     var now = Date.now()
-    var speed = 0
-    if (dlPrev.at > 0 && now > dlPrev.at && received >= dlPrev.received) {
-      speed = (received - dlPrev.received) / ((now - dlPrev.at) / 1000)
+    if (dlPrev.at > 0 && now > dlPrev.at && received > dlPrev.received) {
+      // 只在字节真的增长时刷新速度；两段（视频轨→音频轨）切换时 received
+      // 会回到第二段的起点，此时保留上一段的速度，别让它闪成空白。
+      dlSpeed = (received - dlPrev.received) / ((now - dlPrev.at) / 1000)
     }
-    dlPrev = { at: now, received: received }
+    if (now > dlPrev.at) dlPrev = { at: now, received: received }
     var text = formatBytes(received)
     if (total > 0) text += ' / ' + formatBytes(total)
-    if (speed > 0) text += ' · ' + formatBytes(speed) + '/s'
+    if (dlSpeed > 0) text += ' · ' + formatBytes(dlSpeed) + '/s'
     return text
+  }
+
+  /** 当前阶段已等待的秒数（queued/muxing 用；同一阶段内持续增长）。 */
+  function stageSeconds(status) {
+    var now = Date.now()
+    if (dlStageStatus !== status || dlStageAt <= 0) {
+      dlStageStatus = status
+      dlStageAt = now
+      return 0
+    }
+    return Math.max(0, Math.round((now - dlStageAt) / 1000))
   }
 
   // ────────────────────────────── ffmpeg（高清下载合轨）──────────────────────────────
@@ -2813,7 +3165,10 @@
   function renderDownloadTask(t) {
     if (!t) return
     var tag = t.height ? String(t.height) + 'P' : ''
-    if (t.status === 'done') {
+    var status = String(t.status || '')
+    if (status === 'done') {
+      dlStageStatus = ''
+      dlStageAt = 0
       var size = Number(t.total) > 0 ? Number(t.total) : Number(t.received) || 0
       var multi = Array.isArray(t.paths) && t.paths.length > 1
       if (multi) {
@@ -2829,10 +3184,24 @@
         )
         if (dlStatusEl !== null) dlStatusEl.setAttribute('title', '完整路径：' + String(t.path || ''))
       }
-    } else if (t.status === 'error') setDownloadLine('下载失败: ' + (t.error || '未知原因'), 'error')
-    else if (t.status === 'queued') setDownloadLine('排队中…' + (tag ? '（' + tag + '）' : ''), '')
-    else if (t.status === 'muxing') setDownloadLine('合轨中（ffmpeg -c copy）…' + (tag ? ' ' + tag : ''), '')
-    else {
+    } else if (status === 'error') {
+      dlStageStatus = ''
+      dlStageAt = 0
+      setDownloadLine('下载失败: ' + (t.error || '未知原因'), 'error')
+    } else if (status === 'cancelled') {
+      dlStageStatus = ''
+      dlStageAt = 0
+      setDownloadLine('已取消下载' + (t.error && t.error !== '已取消' ? '（' + t.error + '）' : '（半成品已清理）'), '')
+    } else if (status === 'queued') {
+      var qs = stageSeconds('queued')
+      setDownloadLine('排队中…' + (tag ? '（' + tag + '）' : '') + (qs >= 3 ? ' 已等待 ' + qs + ' 秒' : ''), '')
+    } else if (status === 'muxing') {
+      // 合轨是本地 ffmpeg -c copy，通常 1~2 秒；超过几秒要看得出是在等它，而不是面板没刷新。
+      var ms = stageSeconds('muxing')
+      setDownloadLine('合轨中（ffmpeg -c copy）…' + (tag ? ' ' + tag : '') + (ms >= 3 ? ' 已等待 ' + ms + ' 秒' : ''), '')
+    } else {
+      dlStageStatus = ''
+      dlStageAt = 0
       // total 未知（还没拿到 content-length）时不显示假百分比，只显示已下载量与速度。
       var pct = downloadPct(t)
       var detail = downloadDetail(t)
@@ -2851,37 +3220,71 @@
     }
   }
 
-  /** 下载期间约每秒轮询一次宿主，done/error 后停。 */
-  function pollDownload() {
+  /** 任务结束（done/error/cancelled）后的收尾：停轮询、按钮恢复成「下载当前」。 */
+  function finishDownloadTask() {
+    stopDownloadPoll()
+    dlTaskId = null
+    dlStageStatus = ''
+    dlStageAt = 0
+    syncDownloadButton()
+  }
+
+  /**
+   * 下载期间轮询宿主，**任何非终态都继续**（downloading / queued / muxing）。
+   * 曾经只对 downloading/queued 续轮询：状态一旦跳到 muxing 就再也不拉，
+   * 合轨完成后面板会永远停在「合轨中」+「✕ 取消下载」。
+   * 首轮用更短的延迟：整条链路（下载 1~2s + 合轨）可能不到一秒半。
+   */
+  function pollDownload(delay) {
     if (!dlTaskId || !ROUTES.download || !ROUTES.download.status) return
     stopDownloadPoll()
+    var wait = typeof delay === 'number' ? delay : DL_POLL_MS
     dlTimer = global.setTimeout(function () {
       dlTimer = null
-      fetchJson(ROUTES.download.status + '?id=' + encodeURIComponent(dlTaskId), { cache: 'no-store' }).then(
+      var id = dlTaskId
+      if (!id) return
+      fetchJson(ROUTES.download.status + '?id=' + encodeURIComponent(id), { cache: 'no-store' }).then(
         function (data) {
-          if (!dlTaskId) return
+          // 期间用户点了取消/换了任务：这次响应已过期，别覆盖新的状态行。
+          if (!dlTaskId || dlTaskId !== id) return
           if (!data || data.ok !== true) {
             setDownloadLine((data && data.error) || '查询下载状态失败', 'error')
-            dlTaskId = null
-            syncDownloadButton()
+            finishDownloadTask()
             return
           }
-          renderDownloadTask(data.task || {})
-          var s = data.task && data.task.status
-          if (s === 'downloading' || s === 'queued') pollDownload()
-          else if (s === 'done' || s === 'error') {
-            dlTaskId = null
-            syncDownloadButton()
+          var task = data.task || {}
+          renderDownloadTask(task)
+          var s = String(task.status || '')
+          if (s === 'done' || s === 'error' || s === 'cancelled') {
+            finishDownloadTask()
+            return
           }
+          pollDownload(s === 'muxing' || s === 'queued' ? DL_MUX_POLL_MS : DL_POLL_MS)
         },
         function () {
-          if (!dlTaskId) return
-          dlTaskId = null
+          if (!dlTaskId || dlTaskId !== id) return
           setDownloadLine('查询下载状态失败', 'error')
-          syncDownloadButton()
+          finishDownloadTask()
         },
       )
-    }, 1000)
+    }, wait)
+  }
+
+  /** 单独回查一次任务真实状态（不接管轮询），用于「点取消时任务其实已经结束」的兜底。 */
+  function refreshDownloadOnce(id, failText) {
+    if (!id || !ROUTES.download || !ROUTES.download.status) {
+      setDownloadLine(failText || '已取消下载', '')
+      return
+    }
+    fetchJson(ROUTES.download.status + '?id=' + encodeURIComponent(id), { cache: 'no-store' }).then(
+      function (data) {
+        if (data && data.ok === true && data.task) renderDownloadTask(data.task)
+        else setDownloadLine(failText || '已取消下载', '')
+      },
+      function () {
+        setDownloadLine(failText || '已取消下载', '')
+      },
+    )
   }
 
   function startDownloadCurrent() {
@@ -2900,6 +3303,9 @@
     }
     if (dlBtn !== null) dlBtn.disabled = true
     dlPrev = { at: 0, received: 0 } // 重置速度基准，避免沿用上一次下载的数字
+    dlSpeed = 0
+    dlStageStatus = ''
+    dlStageAt = 0
     // 按当前正在播放的画质下载：高清（MSE）时把分轨索引/高度带给宿主，
     // 宿主会按该清晰度取 DASH 分轨（有 ffmpeg 则合轨成单 mp4，否则分别存视频/音频轨）。
     var quality = { mode: st.hdEffective && dashPlayer !== null ? 'hd' : 'single' }
@@ -2914,12 +3320,17 @@
       }
       quality.height = hit ? Number(hit.height) || 0 : Number(st.current && st.current.height) || 0
     }
-    // 宿主会弹 Windows「另存为」（默认目录=系统下载目录），用户确认后才开始下载。
-    setDownloadLine('请在弹出的窗口选择保存位置…' + (quality.height ? '（' + quality.height + 'P）' : ''), '')
+    // 勾了「每次询问」→ 不传 dir（走系统「另存为」；没桌面时由宿主自动存默认目录）；
+    // 否则用记住的目录直接落盘，不弹任何窗口。
+    var saveDir = st.downloadAsk === true ? '' : String(st.downloadDir || '').trim()
+    var qTag = quality.height ? '（' + quality.height + 'P）' : ''
+    if (saveDir) setDownloadLine('保存到 ' + saveDir + '…' + qTag, '')
+    else if (!dlDialog) setDownloadLine('正在保存到 ' + (dlDir || '默认下载目录') + '…' + qTag, '')
+    else setDownloadLine('请在弹出的窗口选择保存位置…' + qTag, '')
     fetchJson(ROUTES.download.create, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bvid: st.current.bvid, pid: st.pid || 1, quality: quality }),
+      body: JSON.stringify({ bvid: st.current.bvid, pid: st.pid || 1, quality: quality, dir: saveDir }),
     }).then(
       function (data) {
         if (!data || data.ok !== true) {
@@ -2936,7 +3347,15 @@
         dlTaskId = data.id
         renderDownloadTask(data.task)
         syncDownloadButton()
-        pollDownload()
+        // 极短的下载/已被宿主判终态时别再多轮询一次（POST 返回的就是终态）。
+        var postStatus = String((data.task && data.task.status) || '')
+        if (postStatus === 'done' || postStatus === 'error' || postStatus === 'cancelled') {
+          finishDownloadTask()
+          renderDownloadTask(data.task)
+          return
+        }
+        // 首轮很快拉一次：整个下载可能 1~2 秒就结束，1 秒一拉会整段进度都看不到。
+        pollDownload(150)
       },
       function (error) {
         setDownloadLine('下载请求失败：' + (error && error.message ? error.message : error), 'error')
@@ -2956,10 +3375,13 @@
       function (data) {
         if (data && data.ok === true) {
           setDownloadLine('已取消下载（半成品已清理）', '')
-        } else {
-          setDownloadLine('已取消' + (data && data.error ? '（' + data.error + '）' : ''), '')
+          syncDownloadButton()
+          return
         }
+        // 404 = 任务已经自己结束了（多半是刚下完/合轨完）：别再谎报「已取消」，
+        // 回查一次真实状态，面板才会显示「已保存」。
         syncDownloadButton()
+        refreshDownloadOnce(id, '已取消下载')
       },
       function () {
         setDownloadLine('已取消下载', '')
@@ -4033,8 +4455,70 @@
     dlStatusEl.setAttribute('data-level', '')
     dlRow.appendChild(dlHead)
     dlRow.appendChild(dlBtn)
+
+    // 保存位置：标签 + 输入框 + 「每次询问」复选框 + [选择目录][保存] + 页面内目录树。
+    // 设一次并记住 → 之后下载直接落盘，**不再弹系统「另存为」**（Web / Linux 无头靠它）。
+    var dirBlock = el('div', 'dsbili-dl-dirblock')
+    var dirHead = el('div', 'dsbili-dl-dirhead')
+    dirHead.appendChild(el('span', 'dsbili-dl-dirlabel', '保存位置'))
+    dlDirInput = el('input', 'dsbili-input dsbili-dl-dirinput')
+    dlDirInput.type = 'text'
+    dlDirInput.id = 'dsbili-dl-dir-input'
+    dlDirInput.placeholder = '绝对路径，例如 F:\\Downloads\\视频 或 ~/Videos'
+    dlDirInput.addEventListener('keydown', function (ev) {
+      if (ev && (ev.key === 'Enter' || ev.keyCode === 13)) saveDownloadSettings()
+    })
+    dirHead.appendChild(dlDirInput)
+    dirBlock.appendChild(dirHead)
+
+    // 「每次询问保存位置」复选框：勾上 = 每次弹系统「另存为」（没桌面时自动存到默认目录）
+    var askRow = el('label', 'dsbili-dl-askrow')
+    askRow.id = 'dsbili-dl-ask-row'
+    dlAskInput = el('input', 'dsbili-checkbox')
+    dlAskInput.type = 'checkbox'
+    dlAskInput.id = 'dsbili-dl-ask'
+    dlAskInput.addEventListener('change', function () {
+      st.downloadAsk = dlAskInput.checked === true
+      persist()
+      renderDirControls()
+      setDownloadLine(
+        st.downloadAsk
+          ? dlDialog
+            ? '每次下载都会询问保存位置'
+            : '每次下载都会自动保存到 ' + (dlDir || '默认目录')
+          : '下载将保存到：' + (effectiveDownloadDir() || '默认目录'),
+        '',
+      )
+    })
+    askRow.appendChild(dlAskInput)
+    askRow.appendChild(el('span', 'dsbili-dl-asktext', '每次询问保存位置'))
+    dirBlock.appendChild(askRow)
+
+    var dirBtnRow = el('div', 'dsbili-inputrow')
+    dlDirPickBtn = el('button', 'dsbili-btn dsbili-dl-dirbtn', '📂 选择目录')
+    dlDirPickBtn.id = 'dsbili-dl-dir-pick'
+    dlDirPickBtn.addEventListener('click', toggleDirTree)
+    dlDirSaveBtn = el('button', 'dsbili-btn dsbili-dl-dirbtn', '保存')
+    dlDirSaveBtn.id = 'dsbili-dl-dir-save'
+    dlDirSaveBtn.addEventListener('click', saveDownloadSettings)
+    dirBtnRow.appendChild(dlDirPickBtn)
+    dirBtnRow.appendChild(dlDirSaveBtn)
+    dirBlock.appendChild(dirBtnRow)
+
+    // 目录树（点「选择目录」才展开；纯页面内，不弹任何系统对话框）
+    dlTreeEl = el('div', 'dsbili-dl-tree')
+    dlTreeEl.id = 'dsbili-dl-tree'
+    dlTreeEl.setAttribute('data-open', '0')
+    dirBlock.appendChild(dlTreeEl)
+
+    dlDirHintEl = el('div', 'dsbili-status dsbili-dl-dirhint', '')
+    dlDirHintEl.setAttribute('data-level', '')
+    dirBlock.appendChild(dlDirHintEl)
+    dlRow.appendChild(dirBlock)
+
     dlRow.appendChild(dlStatusEl)
     pane('download').appendChild(dlRow)
+    renderDirControls()
     loadDownloadDir()
 
     // ffmpeg 状态 / 一键下载（只有宿主提供 ffmpeg 路由时才显示）
@@ -4561,6 +5045,14 @@
       ffmpeg: {
         refresh: loadFfmpegStatus,
         install: toggleFfmpegInstall,
+      },
+      // 下载保存位置：refresh=重拉宿主默认目录/是否弹框；set=记住自定义目录；clear=恢复每次询问。
+      downloadDir: {
+        refresh: loadDownloadDir,
+        set: commitDownloadDir,
+        clear: function () {
+          return commitDownloadDir('')
+        },
       },
       open: openPanel,
       close: closePanel,

@@ -38,6 +38,7 @@ import {
 } from './lib/auth.js'
 import { qrPng } from './lib/qr.js'
 import { createDownloader } from './lib/download.js'
+import { listDirs } from './lib/browse.js'
 import { pickSavePath } from './lib/save-dialog.js'
 import { describeFfmpeg, installFfmpeg, getInstallState, cancelInstall } from './lib/ffmpeg.js'
 import { fetchDanmaku } from './lib/danmaku.js'
@@ -65,6 +66,7 @@ const AUTH_STATUS_ROUTE = `${ROUTE_PREFIX}/auth/status`
 const AUTH_LOGOUT_ROUTE = `${ROUTE_PREFIX}/auth/logout`
 const DOWNLOAD_ROUTE = `${ROUTE_PREFIX}/download`
 const DOWNLOADS_ROUTE = `${ROUTE_PREFIX}/downloads`
+const BROWSE_ROUTE = `${ROUTE_PREFIX}/browse`
 const FFMPEG_ROUTE = `${ROUTE_PREFIX}/ffmpeg`
 const FFMPEG_INSTALL_ROUTE = `${ROUTE_PREFIX}/ffmpeg/install`
 const OPEN_ROUTE = `${ROUTE_PREFIX}/open`
@@ -238,6 +240,8 @@ export function apply(ctx) {
       create: DOWNLOAD_ROUTE,
       status: DOWNLOAD_ROUTE,
       list: DOWNLOADS_ROUTE,
+      // 目录树（面板里「选择目录」用）：GET ?path=<绝对路径>，空 → 返回浏览起点
+      browse: BROWSE_ROUTE,
     },
     ffmpeg: {
       status: FFMPEG_ROUTE,
@@ -554,6 +558,9 @@ export function apply(ctx) {
                     .startDownload(body.bvid.trim(), {
                       pid: Number(body.pid) || undefined,
                       quality,
+                      // 面板里记住的保存目录：有这个就直接落盘，不弹「另存为」
+                      //（Web 模式 / Linux 无头环境看不到对话框，只能靠它）。
+                      dir: typeof body.dir === 'string' ? body.dir.trim() : '',
                       decide: async (info) => {
                         if (explicitDir && explicitName) return path.join(explicitDir, explicitName)
                         if (noDialog) return ''
@@ -623,7 +630,31 @@ export function apply(ctx) {
                 ok: true,
                 list: downloader.listDownloads(),
                 dir: downloader.getDownloadDir(),
+                // 宿主会不会弹系统「另存为」：客户端据此决定文案（不会弹时别让用户干等一个窗口）。
+                dialog: process.platform === 'win32' && String(process.env.DSH_BILI_NO_DIALOG || '') !== '1',
               })
+            } catch (error) {
+              sendJson(res, 500, { ok: false, error: describe(error) })
+            }
+          },
+        }),
+      )
+
+      // 目录树：面板里「选择目录」用（Web/Linux 无头环境没有系统保存框，只能页面里挑）。
+      // 只列目录、只读；按 media 路由同款策略挡 cross-site（别让任意网页借本机端口扫盘）。
+      disposers.push(
+        child.webServer.register({
+          kind: 'exact',
+          path: BROWSE_ROUTE,
+          handler: (req, res) => {
+            if (typeof req.headers['sec-fetch-site'] === 'string' && req.headers['sec-fetch-site'] === 'cross-site') {
+              sendJson(res, 403, { ok: false, error: 'browse: cross-site forbidden' })
+              return
+            }
+            try {
+              const url = parseUrl(req)
+              const wanted = url.searchParams.get('path') || ''
+              sendJson(res, 200, listDirs(wanted))
             } catch (error) {
               sendJson(res, 500, { ok: false, error: describe(error) })
             }

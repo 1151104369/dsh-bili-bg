@@ -20,7 +20,8 @@ process.env.DSH_BILI_NO_DIALOG = '1'
 const { apply, VERSION } = await import('../index.js')
 const { qrPng, qrMatrix } = await import('../lib/qr.js')
 const { parsePoll, saveAuth } = await import('../lib/auth.js')
-const { pickDashTracks, findFfmpeg } = await import('../lib/download.js')
+const { pickDashTracks, findFfmpeg, expandDir } = await import('../lib/download.js')
+const { listDirs, rootsForPlatform } = await import('../lib/browse.js')
 const { extractTarEntry } = await import('../lib/ffmpeg.js')
 
 const routes = new Map()
@@ -211,6 +212,17 @@ ok('downloads list ok', dlList.ok === true && Array.isArray(dlList.list) && type
   n: dlList.list?.length,
   dir: dlList.dir,
 })
+// 默认保存目录就是「下载」目录本身（不再套一层 DSH-B站背景）
+ok(
+  'default download dir is the Downloads root (no extra subfolder)',
+  dlList.dir === path.join(TMP_HOME, 'downloads') && !dlList.dir.includes('DSH-B站背景'),
+  dlList.dir,
+)
+ok(
+  'downloads response exposes dialog capability',
+  typeof dlList.dialog === 'boolean' && dlList.dialog === false,
+  dlList.dialog,
+)
 
 // ④ 下载状态：未知 id → 404 + ok:false
 const dlUnknown = await (await fetch(base + '/dsh-bili/download?id=nope')).json()
@@ -326,6 +338,93 @@ ok('download unknown id returns 404', dlUnknown.ok === false && typeof dlUnknown
 //    DELETE → status 变 cancelled；.part 半成品与正式文件都不应残留。
 const qCancel = await (await fetch(base + '/dsh-bili/queue?source=popular&count=20')).json()
 const shortestCancel = (qCancel.list || []).slice().sort((a, b) => (a.duration || 0) - (b.duration || 0))[0]
+
+// ⑤'' 保存目录（面板里记住的那个）：dir 展开 + POST 带 dir 直接落盘（不弹对话框）。
+{
+  ok('expandDir expands env vars and strips quotes', expandDir('%DSH_HOME%') === TMP_HOME && expandDir('"F:\\a\\b"') === 'F:\\a\\b', expandDir('%DSH_HOME%'))
+  ok('expandDir keeps relative paths as-is', expandDir('relative/dir') === 'relative/dir', expandDir('relative/dir'))
+  ok('expandDir expands ~', expandDir('~') === os.homedir(), expandDir('~'))
+}
+if (shortestCancel && shortestCancel.bvid) {
+  const dirTarget = path.join(TMP_HOME, 'custom-out')
+  const withDir = await (
+    await fetch(base + '/dsh-bili/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bvid: shortestCancel.bvid, dir: dirTarget }),
+    })
+  ).json()
+  ok(
+    'download honours explicit dir (no dialog)',
+    withDir.ok === true && withDir.task && String(withDir.task.path).startsWith(dirTarget),
+    withDir.ok ? withDir.task.path : withDir.error,
+  )
+  if (withDir.ok === true && withDir.id) {
+    await fetch(base + '/dsh-bili/download?id=' + encodeURIComponent(withDir.id), { method: 'DELETE' })
+  }
+  const relDir = await (
+    await fetch(base + '/dsh-bili/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bvid: shortestCancel.bvid, dir: 'relative/dir' }),
+    })
+  ).json()
+  ok(
+    'relative dir rejected with 422 + readable error',
+    relDir.ok === false && typeof relDir.error === 'string' && relDir.error.includes('绝对路径'),
+    relDir.error,
+  )
+} else {
+  console.log('SKIP download-dir e2e（拿不到热门列表）')
+}
+
+// ⑤''' 目录树（面板里「选择目录」用）：只列目录、只读、挡 cross-site。
+{
+  ok('config exposes browse route', !!(cfg.download && cfg.download.browse && cfg.download.browse.includes('/browse')), cfg.download)
+  // 平台起点：纯函数，不依赖真实磁盘
+  const winRoots = rootsForPlatform('win32', 'C:\\Users\\x')
+  ok('win32 roots include drives', winRoots.some((r) => r === 'C:\\') && winRoots[0].includes('Users'), winRoots.slice(0, 3))
+  const linRoots = rootsForPlatform('linux', '/home/x')
+  ok('linux roots include / and home', linRoots.includes('/') && linRoots.includes('/home/x') && linRoots.includes('/mnt'), linRoots)
+
+  const rootsRes = await (await fetch(base + '/dsh-bili/browse')).json()
+  ok(
+    'browse without path returns platform roots',
+    rootsRes.ok === true && rootsRes.path === '' && Array.isArray(rootsRes.roots) && rootsRes.roots.length > 0,
+    { path: rootsRes.path, n: rootsRes.roots && rootsRes.roots.length },
+  )
+
+  const subDir = path.join(TMP_HOME, 'browse-sub')
+  fsx.mkdirSync(subDir, { recursive: true })
+  fsx.writeFileSync(path.join(TMP_HOME, 'browse-file.txt'), 'x')
+  const listed = await (await fetch(base + '/dsh-bili/browse?path=' + encodeURIComponent(TMP_HOME))).json()
+  ok(
+    'browse lists subdirs and skips files',
+    listed.ok === true &&
+      listed.path === TMP_HOME &&
+      listed.dirs.some((d) => d.path === subDir) &&
+      !listed.dirs.some((d) => /browse-file/.test(String(d.path))),
+    listed.dirs && listed.dirs.map((d) => d.name),
+  )
+  ok('browse reports parent dir', typeof listed.parent === 'string' && listed.parent.length > 0, listed.parent)
+
+  // 传文件路径 → 退到它所在目录（用户常从「最近文件」粘路径）
+  const asFile = await (await fetch(base + '/dsh-bili/browse?path=' + encodeURIComponent(path.join(TMP_HOME, 'browse-file.txt')))).json()
+  ok('browse on a file falls back to its parent dir', asFile.ok === true && asFile.path === TMP_HOME, asFile.path)
+
+  // 相对路径 / 不存在的目录 → ok:true 但带可读 error（树里显示，不崩）
+  const relBrowse = await (await fetch(base + '/dsh-bili/browse?path=' + encodeURIComponent('relative/dir'))).json()
+  ok('browse rejects relative path with readable error', relBrowse.ok === true && String(relBrowse.error || '').includes('绝对路径'), relBrowse.error)
+  const goneBrowse = await (await fetch(base + '/dsh-bili/browse?path=' + encodeURIComponent(path.join(TMP_HOME, 'nope-xyz')))).json()
+  ok('browse on missing dir degrades gracefully', goneBrowse.ok === true && !!goneBrowse.error, goneBrowse.error)
+
+  // 跨站防护：这个路由能扫盘，绝不能让任意网页借本机端口列目录
+  const cross = await fetch(base + '/dsh-bili/browse?path=' + encodeURIComponent(TMP_HOME), {
+    headers: { 'Sec-Fetch-Site': 'cross-site' },
+  })
+  ok('browse blocks cross-site requests', cross.status === 403, cross.status)
+}
+
 if (shortestCancel && shortestCancel.bvid) {
   const start = await (
     await fetch(base + '/dsh-bili/download', {

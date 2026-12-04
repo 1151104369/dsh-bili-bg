@@ -171,7 +171,7 @@ function stubFetch(url, opts) {
     openCalls.push(u)
     payload = { ok: true, url: 'https://www.bilibili.com/video/' }
   } else if (u.includes('/downloads')) {
-    payload = { ok: true, list: [], dir: '/Downloads/DSH-B站背景' }
+    payload = { ok: true, list: [], dir: '/Downloads' }
   } else if (u.includes('/download')) {
     // 先按 /download（比 /downloads 靠后判断）——注意 /downloads 在其上方。
     if (opts && opts.method === 'POST') {
@@ -238,6 +238,7 @@ const window = {
       create: '/dsh-bili/download',
       status: '/dsh-bili/download',
       list: '/dsh-bili/downloads',
+      browse: '/dsh-bili/browse',
     },
     ffmpeg: {
       status: '/dsh-bili/ffmpeg',
@@ -446,7 +447,11 @@ ok('download section rendered in panel body', !!dlRow && !!dlBtn && dlRow !== nu
 ok('download button enabled after current loaded', !!dlBtn && dlBtn.disabled === false)
 // 面板应显示宿主解析出的保存目录（避免用户不知道文件去哪了）
 const dlDirEl = findByClass(document.body, 'dsbili-dl-dir')
-ok('download dir shown in panel', !!dlDirEl && String(dlDirEl.textContent).includes('DSH-B站背景'), dlDirEl && dlDirEl.textContent)
+ok(
+  'download dir row shows 每次询问 by default',
+  !!dlDirEl && String(dlDirEl.textContent) === '每次询问',
+  dlDirEl && dlDirEl.textContent,
+)
 
 // ffmpeg：未检测到时显示「下载 ffmpeg」按钮 + 说明；点一下会发起安装请求。
 const ffBtn = document.getElementById ? null : null
@@ -901,6 +906,312 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
     })(),
   )
   hdApi.teardown()
+}
+
+// ── 下载「合轨」阶段不能把轮询停掉（0.11.2 回归）──
+// 真实链路：下载 1~2s，紧接着 ffmpeg -c copy 合轨 0.3s。旧实现只在 downloading/queued
+// 续轮询，状态一跳 muxing 就再也不拉 → 面板永久停在「合轨中」+「✕ 取消下载」，
+// 文件其实已经下完。这里让第一次轮询直接返回 muxing，验证能一路走到 done。
+{
+  const muxDoc = makeDocument()
+  let muxPoll = 0
+  function muxFetch(url, opts) {
+    const u = String(url)
+    const method = opts && opts.method
+    let payload = {}
+    if (u.includes('/auth/status')) payload = { ok: true, loggedIn: true, account: { uname: '合轨测试', mid: 7 } }
+    else if (u.includes('/downloads')) payload = { ok: true, list: [], dir: '/Downloads' }
+    else if (u.includes('/download') && method === 'POST') {
+      payload = {
+        ok: true,
+        id: 'dl_mux',
+        task: { id: 'dl_mux', status: 'downloading', received: 1048576, total: 4194304, height: 852, quality: 'hd', path: '/Downloads/a.mp4' },
+      }
+    } else if (u.includes('/download')) {
+      // 首次查询已经在合轨（下载比 1s 还快），第二次才 done。
+      muxPoll += 1
+      payload = {
+        ok: true,
+        task: {
+          id: 'dl_mux',
+          status: muxPoll <= 1 ? 'muxing' : 'done',
+          received: 4194304,
+          total: 4194304,
+          height: 852,
+          path: '/Downloads/麦多馅饼-BV18okvzgE9s-852p.mp4',
+          paths: ['/Downloads/麦多馅饼-BV18okvzgE9s-852p.mp4'],
+          note: '',
+        },
+      }
+    } else if (u.includes('/state')) payload = method === 'POST' ? { ok: true } : { ok: true, state: {} }
+    else if (u.includes('/play')) {
+      payload = { ok: true, bvid: 'BV18okvzgE9s', title: '麦多馅饼', src: '/dsh-bili/media?bvid=BV18okvzgE9s&cid=1', duration: 60, quality: 64, owner: 'o' }
+    } else if (u.includes('/queue')) payload = { ok: true, list: [] }
+    return Promise.resolve({ json: () => Promise.resolve(payload) })
+  }
+  const muxWin = {
+    document: muxDoc,
+    fetch: muxFetch,
+    setTimeout,
+    clearTimeout,
+    MutationObserver: undefined,
+    setInterval,
+    clearInterval,
+    console,
+    location: { search: '' },
+    __DSH_BILI_BG__: window.__DSH_BILI_BG__,
+  }
+  muxWin.window = muxWin
+  muxWin.globalThis = muxWin
+  const muxRunner = new Function(
+    'window',
+    'document',
+    'fetch',
+    'setTimeout',
+    'clearTimeout',
+    'console',
+    code + '\nreturn window.__DSH_BILI_BG_API__;',
+  )
+  const muxApi = muxRunner(muxWin, muxDoc, muxFetch, setTimeout, clearTimeout, console)
+  await new Promise((r) => setTimeout(r, 120))
+  muxApi.play('BV18okvzgE9s')
+  await new Promise((r) => setTimeout(r, 80))
+  const muxStatusEl = findByClass(muxDoc.body, 'dsbili-dl-status')
+  const muxBtnEl = findById(muxDoc.body, 'dsbili-dl-btn')
+  muxApi.download()
+  await new Promise((r) => setTimeout(r, 300))
+  ok('muxing state is rendered', !!muxStatusEl && String(muxStatusEl.textContent).includes('合轨中'), muxStatusEl && muxStatusEl.textContent)
+  ok('button is cancel while muxing', !!muxBtnEl && muxBtnEl.textContent === '✕ 取消下载', muxBtnEl && muxBtnEl.textContent)
+  // 关键回归：合轨结束后必须继续轮询，面板要落到「已保存」、按钮回到「下载当前」。
+  await new Promise((r) => setTimeout(r, 1200))
+  ok(
+    'poll keeps running after muxing and reaches done',
+    !!muxStatusEl && String(muxStatusEl.textContent).includes('已保存') && String(muxStatusEl.textContent).includes('852P'),
+    muxStatusEl && muxStatusEl.textContent,
+  )
+  ok('button restores after mux completes', !!muxBtnEl && muxBtnEl.textContent === '⬇ 下载当前', muxBtnEl && muxBtnEl.textContent)
+  muxApi.teardown()
+}
+
+// ── 保存位置：复选框「每次询问」+ 标签/编辑框 + 页面内目录树（不弹系统对话框）──
+{
+  const dirDoc = makeDocument()
+  const dirBodies = []
+  const dirStateBodies = []
+  const browseCalls = []
+  let dirDialog = true
+  const FS = {
+    '': { path: '', parent: null, roots: [{ name: '/home/tester', path: '/home/tester' }, { name: '/', path: '/' }], dirs: [] },
+    '/home/tester': {
+      path: '/home/tester',
+      parent: '/',
+      dirs: [{ name: 'Videos', path: '/home/tester/Videos' }, { name: 'Downloads', path: '/home/tester/Downloads' }],
+    },
+    '/home/tester/Videos': { path: '/home/tester/Videos', parent: '/home/tester', dirs: [] },
+    '/': { path: '/', parent: null, dirs: [{ name: 'home', path: '/home' }] },
+  }
+  function allByClass(node, cls, out) {
+    const acc = out || []
+    if (!node) return acc
+    if (String(node.className || '').split(/\s+/).indexOf(cls) !== -1) acc.push(node)
+    for (const c of node.children || []) allByClass(c, cls, acc)
+    return acc
+  }
+  function dirFetch(url, opts) {
+    const u = String(url)
+    const method = opts && opts.method
+    let payload = {}
+    if (u.includes('/auth/status')) payload = { ok: true, loggedIn: true, account: { uname: '目录测试', mid: 6 } }
+    else if (u.includes('/browse')) {
+      const m = /[?&]path=([^&]*)/.exec(u)
+      const p = m ? decodeURIComponent(m[1]) : ''
+      browseCalls.push(p)
+      payload = { ok: true, ...(FS[p] || { path: '', parent: null, roots: [], dirs: [], error: '目录不存在或不可访问' }) }
+    } else if (u.includes('/downloads')) payload = { ok: true, list: [], dir: 'F:/Downloads', dialog: dirDialog }
+    else if (u.includes('/download') && method === 'POST') {
+      try {
+        dirBodies.push(JSON.parse(String(opts.body || '{}')))
+      } catch {
+        dirBodies.push({})
+      }
+      payload = {
+        ok: true,
+        id: 'dl_dir',
+        task: { id: 'dl_dir', status: 'done', received: 4096, total: 4096, height: 852, path: '/home/tester/Videos/a.mp4', paths: ['/home/tester/Videos/a.mp4'] },
+      }
+    } else if (u.includes('/download')) {
+      payload = { ok: true, task: { id: 'dl_dir', status: 'done', received: 4096, total: 4096, height: 852, path: '/home/tester/Videos/a.mp4' } }
+    } else if (u.includes('/state')) {
+      if (method === 'POST') {
+        try {
+          dirStateBodies.push(JSON.parse(String(opts.body || '{}')))
+        } catch {
+          dirStateBodies.push({})
+        }
+        payload = { ok: true }
+      } else payload = { ok: true, state: {} }
+    } else if (u.includes('/play')) {
+      payload = { ok: true, bvid: 'BV1DIRTEST', title: '目录测试', src: '/dsh-bili/media?bvid=BV1DIRTEST&cid=1', duration: 60, quality: 64, owner: 'o' }
+    } else if (u.includes('/queue')) payload = { ok: true, list: [] }
+    return Promise.resolve({ json: () => Promise.resolve(payload) })
+  }
+  const dirWin = {
+    document: dirDoc,
+    fetch: dirFetch,
+    setTimeout,
+    clearTimeout,
+    MutationObserver: undefined,
+    setInterval,
+    clearInterval,
+    console,
+    location: { search: '' },
+    __DSH_BILI_BG__: window.__DSH_BILI_BG__,
+  }
+  dirWin.window = dirWin
+  dirWin.globalThis = dirWin
+  const dirRunner = new Function(
+    'window',
+    'document',
+    'fetch',
+    'setTimeout',
+    'clearTimeout',
+    'console',
+    code + '\nreturn window.__DSH_BILI_BG_API__;',
+  )
+  const dirApi = dirRunner(dirWin, dirDoc, dirFetch, setTimeout, clearTimeout, console)
+  await new Promise((r) => setTimeout(r, 120))
+  dirApi.play('BV1DIRTEST')
+  await new Promise((r) => setTimeout(r, 80))
+
+  const dirStatusEl = findByClass(dirDoc.body, 'dsbili-dl-status')
+  const dirLineEl = findByClass(dirDoc.body, 'dsbili-dl-dir')
+  const dirLabelEl = findByClass(dirDoc.body, 'dsbili-dl-dirlabel')
+  const dirInput = findById(dirDoc.body, 'dsbili-dl-dir-input')
+  const askInput = findById(dirDoc.body, 'dsbili-dl-ask')
+  const pickBtn = findById(dirDoc.body, 'dsbili-dl-dir-pick')
+  const saveBtn = findById(dirDoc.body, 'dsbili-dl-dir-save')
+  const treeEl = findById(dirDoc.body, 'dsbili-dl-tree')
+  const dirHint = findByClass(dirDoc.body, 'dsbili-dl-dirhint')
+
+  // ① 布局：标签 + 编辑框 + 复选框 + 选择/保存
+  ok('save-location label rendered', !!dirLabelEl && String(dirLabelEl.textContent) === '保存位置', dirLabelEl && dirLabelEl.textContent)
+  ok('save-location input rendered', !!dirInput && dirInput.type === 'text')
+  ok('ask checkbox rendered', !!askInput && askInput.type === 'checkbox')
+  ok('ask checkbox checked by default (old behavior)', askInput.checked === true && dirApi.state.downloadAsk === true)
+  ok('input disabled while asking every time', dirInput.disabled === true)
+  ok('pick/save disabled while asking every time', pickBtn.disabled === true && saveBtn.disabled === true)
+  ok('dir summary shows 每次询问', !!dirLineEl && String(dirLineEl.textContent) === '每次询问', dirLineEl && dirLineEl.textContent)
+  ok('dir summary not marked custom', !!dirLineEl && dirLineEl.getAttribute('data-custom') === '0')
+  dirApi.download()
+  ok(
+    'pending status asks for the save dialog when asking',
+    !!dirStatusEl && String(dirStatusEl.textContent).includes('请在弹出的窗口选择保存位置'),
+    dirStatusEl && dirStatusEl.textContent,
+  )
+  await new Promise((r) => setTimeout(r, 120))
+
+  // ② 取消勾选 → 输入框和按钮可用，回填宿主默认目录
+  askInput.checked = false
+  askInput.emit('change')
+  ok('unchecking ask enables input', dirInput.disabled === false)
+  ok('unchecking ask enables pick/save', pickBtn.disabled === false && saveBtn.disabled === false)
+  ok('input prefilled with host default dir', String(dirInput.value).includes('F:/Downloads'), dirInput.value)
+  ok('ask state saved to client state', dirApi.state.downloadAsk === false)
+
+  // ③ 选择目录 → 目录树从输入框里的路径开始
+  ok('dir tree collapsed by default', !!treeEl && treeEl.getAttribute('data-open') === '0')
+  dirInput.value = '/home/tester'
+  pickBtn.emit('click')
+  ok('dir tree expands on 选择目录', !!treeEl && treeEl.getAttribute('data-open') === '1')
+  await new Promise((r) => setTimeout(r, 80))
+  ok('browse starts from the input path', browseCalls[browseCalls.length - 1] === '/home/tester', browseCalls)
+  let rows = allByClass(treeEl, 'dsbili-dl-treerow')
+  ok('tree lists subdirs of current dir', rows.length >= 1, rows.map((r) => r.textContent))
+  // 起点：点「起点」回到根列表
+  const rootsBtn = allByClass(treeEl, 'dsbili-dl-treeroots')[0]
+  rootsBtn.emit('click')
+  await new Promise((r) => setTimeout(r, 60))
+  rows = allByClass(treeEl, 'dsbili-dl-treerow')
+  ok('tree shows browse roots', rows.length === 2 && rows.some((r) => r.getAttribute('data-path') === '/'), rows.map((r) => r.getAttribute('data-path')))
+  // 进入 /home/tester
+  rows.filter((r) => r.getAttribute('data-path') === '/home/tester')[0].emit('click')
+  await new Promise((r) => setTimeout(r, 60))
+  rows = allByClass(treeEl, 'dsbili-dl-treerow')
+  ok('tree enters a dir and lists its children', rows.some((r) => r.getAttribute('data-path') === '/home/tester/Videos'), rows.map((r) => r.getAttribute('data-path')))
+  // 进入 Videos（空目录）
+  rows.filter((r) => r.getAttribute('data-path') === '/home/tester/Videos')[0].emit('click')
+  await new Promise((r) => setTimeout(r, 60))
+  const pathEl = findByClass(treeEl, 'dsbili-dl-treepath')
+  ok('tree path reflects current dir', !!pathEl && String(pathEl.textContent) === '/home/tester/Videos', pathEl && pathEl.textContent)
+  ok('empty dir shows a hint', allByClass(treeEl, 'dsbili-dl-treeempty').length >= 1)
+
+  // ④ 用这个目录 → 立刻保存（不用再点一次）
+  findById(treeEl, 'dsbili-dl-tree-use').emit('click')
+  ok('using tree dir fills the input', String(dirInput.value) === '/home/tester/Videos', dirInput.value)
+  ok('using tree dir saves it', dirApi.state.downloadDir === '/home/tester/Videos', dirApi.state.downloadDir)
+  ok('using tree dir unchecks ask', dirApi.state.downloadAsk === false)
+  ok('tree closes after 用这个目录', !!treeEl && treeEl.getAttribute('data-open') === '0')
+  ok('dir summary shows the picked dir', !!dirLineEl && String(dirLineEl.textContent) === '/home/tester/Videos', dirLineEl && dirLineEl.textContent)
+  ok('dir summary marked custom', !!dirLineEl && dirLineEl.getAttribute('data-custom') === '1')
+  await new Promise((r) => setTimeout(r, 700))
+  ok(
+    'dir + ask persisted to host state',
+    dirStateBodies.some((b) => b.downloadDir === '/home/tester/Videos' && b.downloadAsk === false),
+    dirStateBodies.length,
+  )
+
+  // ⑤ 下载请求带上选中的目录，文案不再提弹窗
+  dirBodies.length = 0
+  dirApi.download()
+  ok(
+    'pending status names the custom dir (no dialog wording)',
+    !!dirStatusEl && String(dirStatusEl.textContent).includes('保存到 /home/tester/Videos') && String(dirStatusEl.textContent).indexOf('请在弹出的窗口') === -1,
+    dirStatusEl && dirStatusEl.textContent,
+  )
+  await new Promise((r) => setTimeout(r, 120))
+  ok('download request carries custom dir', !!dirBodies[0] && dirBodies[0].dir === '/home/tester/Videos', dirBodies[0])
+
+  // ⑥ 相对路径当场拒绝，状态不变
+  dirInput.value = 'Downloads'
+  saveBtn.emit('click')
+  ok(
+    'relative dir rejected with inline hint',
+    !!dirHint && String(dirHint.textContent).includes('绝对路径') && dirApi.state.downloadDir === '/home/tester/Videos',
+    dirHint && dirHint.textContent,
+  )
+
+  // ⑦ 再勾上「每次询问」→ 不用记住的目录，下载请求 dir 为空
+  dirHint.textContent = ''
+  askInput.checked = true
+  askInput.emit('change')
+  ok('re-checking ask disables input again', dirInput.disabled === true)
+  dirBodies.length = 0
+  dirApi.download()
+  await new Promise((r) => setTimeout(r, 120))
+  ok('asking again sends empty dir', !!dirBodies[0] && dirBodies[0].dir === '', dirBodies[0] && dirBodies[0].dir)
+
+  // ⑧ 宿主不会弹框（Linux / Web 无头 / NO_DIALOG）：文案改成「正在保存到」
+  dirDialog = false
+  await new Promise((r) => setTimeout(r, 10))
+  dirApi.downloadDir.refresh()
+  await new Promise((r) => setTimeout(r, 80))
+  ok(
+    'dir summary shows the default dir when host has no dialog',
+    !!dirLineEl && String(dirLineEl.textContent).includes('F:/Downloads'),
+    dirLineEl && dirLineEl.textContent,
+  )
+  dirApi.download()
+  ok(
+    'pending status says saving to default dir when host has no dialog',
+    !!dirStatusEl && String(dirStatusEl.textContent).includes('正在保存到') && String(dirStatusEl.textContent).indexOf('请在弹出的窗口') === -1,
+    dirStatusEl && dirStatusEl.textContent,
+  )
+  await new Promise((r) => setTimeout(r, 120))
+
+  // ⑨ API：清空目录 = 回到每次询问
+  dirApi.downloadDir.clear()
+  ok('api clear resets to asking', dirApi.state.downloadDir === '' && dirApi.state.downloadAsk === true)
+  dirApi.teardown()
 }
 
 // ── 计划第五项：分P / 纯氛围静音墙纸 / 弹幕（新功能冒烟） ──
