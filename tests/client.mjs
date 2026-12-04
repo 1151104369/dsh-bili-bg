@@ -504,11 +504,11 @@ api.download()
 await new Promise((r) => setTimeout(r, 60))
 const dlText3 = dlStatusEl ? String(dlStatusEl.textContent) : ''
 ok('mid-download cancel acknowledged', dlText3.includes('已取消下载'), dlText3)
-ok('download button restored after cancel', dlBtn.textContent === '⬇ 下载当前' && dlBtn.disabled === false)
+ok('download button restored after cancel', dlBtn.textContent === '⬇ 下载视频' && dlBtn.disabled === false)
 
-// ── 只下音频：按钮 → 请求带 mode=audio → 状态行说音频/m4a → 运行中禁用 ──
+// ── 仅音频：按钮 → 请求带 mode=audio → 状态行说音频/m4a → 运行中禁用 ──
 const audioBtn = findById(document.body, 'dsbili-dl-audio-btn')
-ok('audio-only button rendered', !!audioBtn && String(audioBtn.textContent).includes('只下音频'), audioBtn && audioBtn.textContent)
+ok('audio-only button rendered', !!audioBtn && String(audioBtn.textContent).includes('仅音频'), audioBtn && audioBtn.textContent)
 ok('audio-only button enabled when a video is loaded', !!audioBtn && audioBtn.disabled === false)
 downloadBodies.length = 0
 audioBtn.emit('click')
@@ -525,7 +525,7 @@ ok('audio button disabled while running', !!audioBtn && audioBtn.disabled === tr
 ok('main button becomes cancel while audio runs', dlBtn.textContent === '✕ 取消下载', dlBtn.textContent)
 api.download() // 再点主按钮 = 取消
 await new Promise((r) => setTimeout(r, 60))
-ok('audio cancel restores both buttons', dlBtn.textContent === '⬇ 下载当前' && audioBtn.disabled === false)
+ok('audio cancel restores both buttons', dlBtn.textContent === '⬇ 下载视频' && audioBtn.disabled === false)
 
 // 视频下载请求应明确带 mode=video（宿主据此区分，不靠猜）
 downloadBodies.length = 0
@@ -1018,7 +1018,7 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
     !!muxStatusEl && String(muxStatusEl.textContent).includes('已保存') && String(muxStatusEl.textContent).includes('852P'),
     muxStatusEl && muxStatusEl.textContent,
   )
-  ok('button restores after mux completes', !!muxBtnEl && muxBtnEl.textContent === '⬇ 下载当前', muxBtnEl && muxBtnEl.textContent)
+  ok('button restores after mux completes', !!muxBtnEl && muxBtnEl.textContent === '⬇ 下载视频', muxBtnEl && muxBtnEl.textContent)
   muxApi.teardown()
 }
 

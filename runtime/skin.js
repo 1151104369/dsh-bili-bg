@@ -274,7 +274,7 @@
   var qrPollTimer = null
   var qrPollTries = 0
   var dlBtn = null
-  // 「只下音频」按钮（m4a，不画视频轨）
+  // 「仅音频」按钮（m4a，不画视频轨）
   var dlAudioBtn = null
   var dlStatusEl = null
   var dlDirEl = null
@@ -3190,7 +3190,12 @@
         if (dlStatusEl !== null) dlStatusEl.setAttribute('title', '完整路径：\n' + t.paths.join('\n'))
       } else {
         setDownloadLine(
-          '已保存: ' + fileNameOf(t.path) + (tag ? '（' + tag + '）' : '') + (size > 0 ? '（' + formatBytes(size) + '）' : '') + (t.note ? ' · ' + t.note : ''),
+          // 音频文件的文件名里已经有「-音频」了，这里别再补一个「（音频）」括号
+          '已保存: ' +
+            fileNameOf(t.path) +
+            (tag && t.quality !== 'audio' ? '（' + tag + '）' : '') +
+            (size > 0 ? '（' + formatBytes(size) + '）' : '') +
+            (t.note ? ' · ' + t.note : ''),
           'ok',
         )
         if (dlStatusEl !== null) dlStatusEl.setAttribute('title', '完整路径：' + String(t.path || ''))
@@ -3427,12 +3432,12 @@
         dlBtn.textContent = '✕ 取消下载'
         dlBtn.disabled = !dlAvailable()
       } else {
-        dlBtn.textContent = '⬇ 下载当前'
+        dlBtn.textContent = '⬇ 下载视频'
         dlBtn.disabled = !avail
       }
     }
     if (dlAudioBtn !== null) {
-      dlAudioBtn.textContent = '🎵 只下音频'
+      dlAudioBtn.textContent = '🎵 仅音频'
       dlAudioBtn.disabled = !!dlTaskId || !avail
     }
   }
@@ -4483,15 +4488,15 @@
     dlHead.appendChild(el('span', null, '下载当前视频'))
     dlDirEl = el('span', 'dsbili-dl-dir', '')
     dlHead.appendChild(dlDirEl)
-    dlBtn = el('button', 'dsbili-btn', '⬇ 下载当前')
+    dlBtn = el('button', 'dsbili-btn', '⬇ 下载视频')
     dlBtn.id = 'dsbili-dl-btn'
     dlBtn.addEventListener('click', function () {
       startDownloadCurrent('video')
     })
     // 只下音频：直接取 DASH 音轨存成 .m4a（拿不到音轨时宿主用 ffmpeg 从整段 mp4 抽）
-    dlAudioBtn = el('button', 'dsbili-btn dsbili-dl-audiobtn', '🎵 只下音频')
+    dlAudioBtn = el('button', 'dsbili-btn dsbili-dl-audiobtn', '🎵 仅音频')
     dlAudioBtn.id = 'dsbili-dl-audio-btn'
-    dlAudioBtn.setAttribute('title', '只保存音轨为 .m4a（不下载视频画面，适合听播客/音乐/讲座）')
+    dlAudioBtn.setAttribute('title', '只保存音轨为 .m4a，不下载视频画面（听播客/音乐/讲座都合适）')
     dlAudioBtn.addEventListener('click', function () {
       startDownloadCurrent('audio')
     })
@@ -5108,7 +5113,7 @@
         if (panelSetTab) panelSetTab(id)
       },
       download: startDownloadCurrent,
-      // 只下音频（等价于点面板里的「🎵 只下音频」）
+      // 仅音频（等价于点面板里的「🎵 仅音频」）
       downloadAudio: function () {
         startDownloadCurrent('audio')
       },
