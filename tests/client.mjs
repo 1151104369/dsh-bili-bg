@@ -1339,12 +1339,14 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
         bvid: 'BV1MP',
         title: '多P视频',
         cid,
-        duration: 60,
+        // 真实 B 站 view.duration 是各P 之和；这里模拟「接口只给本P 时长」的修复后行为，
+        // 并且每P 时长不同（P1=30s、P2=45s），用来验证切P 后进度条总长跟着变。
+        duration: pid >= 2 ? 45 : 30,
         quality: 64,
         owner: 'o',
         pages: [
           { page: 1, cid: 9001, part: '第一P', duration: 30 },
-          { page: 2, cid: 9002, part: '第二P', duration: 30 },
+          { page: 2, cid: 9002, part: '第二P', duration: 45 },
         ],
         src: '/dsh-bili/media?bvid=BV1MP&cid=' + cid,
       }
@@ -1415,6 +1417,57 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   ok('page 1 marked active by default', !!pageBtns[0] && pageBtns[0].getAttribute('data-on') === '1')
   ok('play request carries p=1', playCalls.some((u) => /[?&]p=1/.test(u)), playCalls[playCalls.length - 1])
 
+  // ①' 分P 自动续播（回归：P1 播完曾直接跳到列表下一支）
+  {
+    const vEl = findById(doc.body, 'dsbili-video')
+    vEl.duration = 60
+    vEl.currentTime = 59.9
+    vEl.paused = false
+    feat.state.playing = true
+    const before = playCalls.length
+    vEl.emit('ended')
+    await new Promise((r) => setTimeout(r, 150))
+    const last = String(playCalls[playCalls.length - 1])
+    ok(
+      'P1 播完自动切到同一支的 P2（不跳列表下一支）',
+      playCalls.length > before && /[?&]p=2/.test(last) && /BV1MP/.test(last),
+      last,
+    )
+    ok('自动切页后 pid 更新为 2', feat.state.pid === 2, feat.state.pid)
+    // 进度条总长要跟着变成 P2 的（30s → 45s），不能再显示上一P/整部的时长
+    ok('切到 P2 后「总时长」变成该P 的 45s', Number(feat.state.duration) === 45, feat.state.duration)
+
+    // 最后一P 播完 + 循环开 + 连播关 → 回到 P1（整支循环，而不是原地重播 P2）
+    feat.state.carousel = false
+    feat.state.loop = true
+    vEl.currentTime = 59.9
+    vEl.ended = true
+    const beforeLoop = playCalls.length
+    vEl.emit('ended')
+    await new Promise((r) => setTimeout(r, 150))
+    const lastLoop = String(playCalls[playCalls.length - 1])
+    ok('最后一P 播完回到 P1（整支循环）', playCalls.length > beforeLoop && /[?&]p=1/.test(lastLoop) && /BV1MP/.test(lastLoop), lastLoop)
+  }
+
+  // ①'' 结尾看门狗也要认得「还有下一P」（MSE 不一定派发 ended）
+  {
+    const vEl = findById(doc.body, 'dsbili-video')
+    feat.state.pid = 1
+    feat.state.carousel = false
+    feat.state.loop = false
+    vEl.duration = 60
+    vEl.currentTime = 59.9
+    vEl.ended = false
+    vEl.paused = false
+    feat.state.playing = true
+    const before = playCalls.length
+    feat.endCheck()
+    await new Promise((r) => setTimeout(r, 150))
+    const last = String(playCalls[playCalls.length - 1])
+    ok('看门狗：P1 到结尾也会自动切 P2', playCalls.length > before && /[?&]p=2/.test(last) && /BV1MP/.test(last), last)
+    feat.state.loop = true
+  }
+
   // ② 切到第二P：pid=2 + 重解析（换 cid），下载请求带 pid
   pageBtns[1].click && pageBtns[1].click()
   feat.state.pid = 2 // 模拟持久化后再开时从上次的 P 恢复
@@ -1483,7 +1536,9 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   feat.danmaku()
   await new Promise((r) => setTimeout(r, 80))
   ok('danmaku toggled on', feat.state.dm === true)
-  ok('danmaku fetched for current cid', dmCalls.some((u) => u.indexOf('cid=9002') !== -1), dmCalls)
+  // 拉弹幕必须用「当前这支/这一P」的 cid（换视频后不能再沿用上一支的 cid）
+  const curCid = feat.state.current && feat.state.current.cid
+  ok('danmaku fetched for current cid', !!curCid && dmCalls.some((u) => u.indexOf('cid=' + curCid) !== -1), { want: curCid, calls: dmCalls })
   const dmCanvas = findById(doc.body, 'dsbili-danmaku')
   ok('danmaku canvas present in backdrop', !!dmCanvas && !!backdropOf())
 

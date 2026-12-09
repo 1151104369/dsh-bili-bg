@@ -1696,7 +1696,8 @@
       onVideoFailedInCarousel()
       return
     }
-    loadAndPlay(item.bvid)
+    // 换到另一支视频一律从 P1 开始（别把上一支的分P号带过去）
+    loadAndPlay(item.bvid, { pid: 1 })
   }
 
   function next() {
@@ -1719,15 +1720,55 @@
     playQueueIndex(st.index - 1)
   }
 
+  /**
+   * 切到本视频的第 pid 个分P（1-based）。
+   * 「点分P按钮」和「P1 播完自动播 P2」共用这一条路，避免两边行为不一致。
+   */
+  function playPage(pid) {
+    if (!st.current) return false
+    var pages = Array.isArray(st.current.pages) ? st.current.pages : []
+    var want = Math.max(1, Math.floor(Number(pid) || 1))
+    if (pages.length && want > pages.length) return false
+    if (want === st.pid) return false
+    var page = pages[want - 1]
+    st.pid = want
+    st.pendingSeek = 0 // 换 P = 换内容，从头播
+    // 立刻把「总长」换成这一P 的：否则切P 后进度条和详情卡还显示上一P / 整部的时长。
+    // （接口返回后会用同一份数据再校准一次，这里只是让界面即时自洽。）
+    if (page && Number(page.duration) > 0) {
+      st.duration = Number(page.duration)
+      if (st.current) st.current.duration = st.duration
+      updateNow()
+    }
+    setStatus('P' + want + (page && page.part ? ' · ' + page.part : '') + '…', '')
+    loadAndPlay(st.current.bvid || '', { pid: want, hd: st.hd === true })
+    syncPages()
+    persist()
+    return true
+  }
+
   function onEnded() {
     if (endHandled) return
     endHandled = true
+    // 分P 优先：同一支视频还有下一P 就先播下一P，**不能直接跳到列表下一支**
+    //（这正是「P1 播完直接播下一个视频」的根因——老逻辑一上来就 carousel/next()）。
+    var pages = st.current && Array.isArray(st.current.pages) ? st.current.pages : []
+    var pid = Math.max(1, Number(st.pid) || 1)
+    if (pages.length > 1 && pid < pages.length) {
+      playPage(pid + 1)
+      return
+    }
     if (st.carousel) {
       setStatus('播完一支，切下一支…', '')
       next()
       return
     }
     if (st.loop === true) {
+      // 多分P 走到最后一P：整支循环（回到 P1），而不是原地重播最后一P
+      if (pages.length > 1) {
+        playPage(1)
+        return
+      }
       // 高清（MSE）下 blob 源不参与原生 loop：seek 回 0 等 onSeeked 再播。
       if (st.hdEffective && dashPlayer !== null) {
         seekPlayPending = true
@@ -1850,7 +1891,13 @@
       return
     }
     if (endHandled) return
-    var manual = st.carousel === true || (st.loop === true && (st.hdEffective === true || dashPlayer !== null))
+    // 「还有下一P」也算需要手动收尾：MSE 下不一定派发 ended，看门狗要认得这条路
+    var wdPages = st.current && Array.isArray(st.current.pages) ? st.current.pages : []
+    var hasNextPage = wdPages.length > 1 && Math.max(1, Number(st.pid) || 1) < wdPages.length
+    var manual =
+      st.carousel === true ||
+      hasNextPage ||
+      (st.loop === true && (st.hdEffective === true || dashPlayer !== null))
     // 贴近结尾且（需要手动收尾，或 media element 已标记 ended 但没收到事件）→ 视为结束。
     var ended = false
     try {
@@ -1893,7 +1940,7 @@
       if (st.queue.length) playQueueIndex(st.index < 0 ? 0 : st.index)
       else {
         var typed = inputEl && inputEl.value ? inputEl.value : ''
-        if (typed) loadAndPlay(typed)
+        if (typed) loadAndPlay(typed, { pid: 1 })
         else {
           loadQueue().then(function () {
             if (st.queue.length) playQueueIndex(0)
@@ -3740,13 +3787,7 @@
         btn.setAttribute('data-on', st.pid === pageIdx + 1 ? '1' : '0')
         btn.addEventListener('click', function () {
           if (st.current === null) return
-          var pid = pageIdx + 1
-          if (pid === st.pid) return
-          st.pid = pid
-          st.pendingSeek = 0 // 换 P = 换内容，从头播
-          loadAndPlay(st.current.bvid || '', { pid: pid, hd: st.hd === true })
-          syncPages()
-          persist()
+          playPage(pageIdx + 1)
         })
         pageWrap.appendChild(btn)
       })(i)
@@ -4298,11 +4339,11 @@
     inputEl.type = 'text'
     inputEl.placeholder = '输入 BV 号 / 粘贴链接'
     inputEl.addEventListener('keydown', function (ev) {
-      if (ev && ev.key === 'Enter') loadAndPlay(inputEl.value)
+      if (ev && ev.key === 'Enter') loadAndPlay(inputEl.value, { pid: 1 })
     })
     var goBtn = el('button', 'dsbili-btn', '播放')
     goBtn.addEventListener('click', function () {
-      loadAndPlay(inputEl.value)
+      loadAndPlay(inputEl.value, { pid: 1 })
     })
     inputRow.appendChild(inputEl)
     inputRow.appendChild(goBtn)

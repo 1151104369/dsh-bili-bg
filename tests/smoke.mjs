@@ -400,6 +400,28 @@ if (shortestCancel && shortestCancel.bvid) {
   console.log('SKIP download-dir e2e（拿不到热门列表）')
 }
 
+// ⑤'' 分P 时长：/play 必须返回**本P**时长（view.duration 是各P 之和，用它当进度条总长是错的）
+{
+  const mpBv = 'BV1xn1kzZEuB' // 2P：P1 27690s / P2 7859s（用户实际遇到的那支）
+  const mpP1 = await (await fetch(base + '/dsh-bili/play?bvid=' + mpBv + '&p=1')).json()
+  const mpP2 = await (await fetch(base + '/dsh-bili/play?bvid=' + mpBv + '&p=2')).json()
+  if (mpP1.ok === true && mpP2.ok === true && Array.isArray(mpP1.pages) && mpP1.pages.length > 1) {
+    const sum = mpP1.pages.reduce((a, x) => a + (Number(x.duration) || 0), 0)
+    ok(
+      '分P：play 返回本P 时长（不是整部各P之和）',
+      mpP1.duration > 0 && mpP2.duration > 0 && mpP1.duration !== mpP2.duration && mpP1.duration !== sum && mpP2.duration !== sum,
+      { p1: mpP1.duration, p2: mpP2.duration, sum },
+    )
+    ok(
+      '分P：本P 时长与 pages 列表一致 + cid 跟着 P 走',
+      mpP1.duration === mpP1.pages[0].duration && mpP2.duration === mpP2.pages[1].duration && mpP1.cid !== mpP2.cid,
+      { p1: mpP1.duration, pg1: mpP1.pages[0].duration, p2: mpP2.duration, pg2: mpP2.pages[1].duration },
+    )
+  } else {
+    console.log('SKIP 分P 时长 e2e（该视频已不是多P / 网络不可用）:', mpP1.error || mpP2.error || '')
+  }
+}
+
 // ⑤''' 目录树（面板里「选择目录」用）：只列目录、只读、挡 cross-site。
 {
   ok('config exposes browse route', !!(cfg.download && cfg.download.browse && cfg.download.browse.includes('/browse')), cfg.download)
