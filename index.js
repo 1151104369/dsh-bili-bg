@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url'
 import {
   ROUTE_PREFIX,
   fetchQueue,
+  fetchPgcList,
   openMediaStream,
   openDashMedia,
   openPgcMedia,
@@ -57,12 +58,13 @@ export const name = 'dsh-bili-bg'
 export const inject = []
 
 /** 与 package.json 的 version 保持一致。 */
-export const VERSION = '0.14.0'
+export const VERSION = '0.15.0'
 
 const CONFIG_ROUTE = `${ROUTE_PREFIX}/config.json`
 const PLAY_ROUTE = `${ROUTE_PREFIX}/play`
 const MEDIA_ROUTE = `${ROUTE_PREFIX}/media`
 const QUEUE_ROUTE = `${ROUTE_PREFIX}/queue`
+const PGC_ROUTE = `${ROUTE_PREFIX}/pgc`
 const STATE_ROUTE = `${ROUTE_PREFIX}/state`
 const AUTH_QR_ROUTE = `${ROUTE_PREFIX}/auth/qr`
 const AUTH_POLL_ROUTE = `${ROUTE_PREFIX}/auth/poll`
@@ -232,6 +234,8 @@ export function apply(ctx) {
     play: PLAY_ROUTE,
     media: MEDIA_ROUTE,
     queue: QUEUE_ROUTE,
+    // 列表页「番剧」来源：正在追 / 最近更新 / 索引
+    pgc: PGC_ROUTE,
     state: STATE_ROUTE,
     auth: {
       create: AUTH_QR_ROUTE,
@@ -543,6 +547,44 @@ export function apply(ctx) {
             fetchQueue(source, count, cookie, order)
               .then((result) => sendJson(res, 200, { ok: true, ...result }))
               .catch((error) => sendJson(res, 502, { ok: false, error: friendlyError(error) }))
+          },
+        }),
+      )
+
+      // 列表页「番剧」来源：正在追 / 最近更新 / 索引。
+      // mode=follow 需要登录态（mid 从 nav 懒取）；update/index 匿名可用。
+      disposers.push(
+        child.webServer.register({
+          kind: 'exact',
+          path: PGC_ROUTE,
+          handler: async (req, res) => {
+            const url = parseUrl(req)
+            const mode = url.searchParams.get('mode') || 'index'
+            const followType = parseInt(url.searchParams.get('type') || '1', 10) || 1
+            const seasonType = parseInt(url.searchParams.get('seasonType') || '1', 10) || 1
+            const order = parseInt(url.searchParams.get('order') || '0', 10) || 0
+            const page = parseInt(url.searchParams.get('page') || '1', 10) || 1
+            const count = parseInt(url.searchParams.get('count') || '12', 10) || 12
+            try {
+              let mid = 0
+              if (mode === 'follow') {
+                const status = await ensureNav(homeDir)
+                mid = Number(status && status.account && status.account.mid) || 0
+              }
+              const result = await fetchPgcList({
+                mode,
+                cookie: buildCookieHeader(homeDir),
+                mid,
+                followType,
+                seasonType,
+                order,
+                page,
+                count,
+              })
+              sendJson(res, 200, result)
+            } catch (error) {
+              sendJson(res, 502, { ok: false, error: friendlyError(error), list: [] })
+            }
           },
         }),
       )

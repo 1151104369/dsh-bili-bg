@@ -949,6 +949,52 @@ try {
   }
 }
 
+// ⑦ 0.15.0 列表页「番剧」入口：索引/最近更新匿名可用；正在追未登录返回 needAuth。
+{
+  ok('config exposes pgc list route', typeof cfg.pgc === 'string' && cfg.pgc.includes('/dsh-bili/pgc'), cfg.pgc)
+  const pgcIndex = await (
+    await fetch(base + '/dsh-bili/pgc?mode=index&seasonType=1&order=2&page=1&count=5')
+  ).json()
+  if (pgcIndex.ok === true && Array.isArray(pgcIndex.list) && pgcIndex.list.length > 0) {
+    const first = pgcIndex.list[0]
+    ok(
+      'pgc index returns mapped season rows',
+      first.kind === 'pgc' &&
+        first.seasonId > 0 &&
+        typeof first.title === 'string' &&
+        first.title.length > 0 &&
+        /^https:\/\//.test(String(first.cover || '')) &&
+        typeof first.pid === 'number',
+      first,
+    )
+    ok(
+      'pgc index has more pages',
+      pgcIndex.hasMore === true && typeof pgcIndex.total === 'number',
+      { hasMore: pgcIndex.hasMore, total: pgcIndex.total },
+    )
+  } else {
+    console.log('SKIP pgc index e2e（网络/风控）:', pgcIndex.error || JSON.stringify(pgcIndex).slice(0, 160))
+  }
+
+  const pgcMovie = await (await fetch(base + '/dsh-bili/pgc?mode=index&seasonType=2&order=0&page=1&count=3')).json()
+  if (pgcMovie.ok === true && Array.isArray(pgcMovie.list)) {
+    ok(
+      'pgc index supports movie category',
+      pgcMovie.list.length > 0 && pgcMovie.list.every((x) => x.seasonType === 2),
+      pgcMovie.list.slice(0, 3).map((x) => [x.title, x.seasonType]),
+    )
+  } else {
+    console.log('SKIP pgc movie index e2e（网络/风控）:', pgcMovie.error || JSON.stringify(pgcMovie).slice(0, 160))
+  }
+
+  const pgcFollow = await (await fetch(base + '/dsh-bili/pgc?mode=follow&type=1&page=1&count=5')).json()
+  ok(
+    'pgc follow requires login when logged out',
+    pgcFollow.ok === true && pgcFollow.needAuth === true && Array.isArray(pgcFollow.list) && pgcFollow.list.length === 0,
+    pgcFollow,
+  )
+}
+
 console.log(`\n${pass} checks passed`)
 server.close()
 try {

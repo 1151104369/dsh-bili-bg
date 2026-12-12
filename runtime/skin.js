@@ -33,6 +33,8 @@
     queue: str(cfg.queue),
     state: str(cfg.state),
   }
+  // 列表页「番剧」来源（正在追 / 最近更新 / 索引）
+  ROUTES.pgc = str(cfg.pgc)
   ROUTES.auth =
     isObj(cfg.auth) && (str(cfg.auth.create) || str(cfg.auth.status))
       ? {
@@ -161,6 +163,14 @@
     muted: false,
     volume: num(d.volume, 0.8, 0, 1),
     source: d.source === 'ranking' ? 'ranking' : 'popular',
+    // 列表页「番剧」来源：mode=follow 正在追 / update 最近更新 / index 索引。
+    pgcMode: 'index',
+    pgcFollowType: 1, // 1 番剧 / 2 影视
+    pgcSeasonType: 1, // 1 番剧 / 2 电影 / 3 纪录片 / 4 国创 / 5 电视剧
+    pgcOrder: 0, // 0 综合 / 1 最多播放 / 2 最近更新 / 3 最高评分
+    pgcPage: 1,
+    pgcNeedAuth: false,
+    pgcHasMore: true,
     // 宅舞区来源排序：totalrank/click/pubdate/dm/stow（对齐 B 站搜索排序），默认 pubdate。
     danceupSort: 'pubdate',
     count: num(d.count, 12, 1, 30),
@@ -316,6 +326,10 @@
   var qrOverlay = null
   var panelSetTab = null
   var srcFeed = null
+  var srcPgc = null
+  // 番剧来源下的模式/分类/排序/换一批控件（只在 source=pgc 时显示）
+  var pgcBar = null
+  var pgcBarSig = ''
   var qrPollTimer = null
   var qrPollTries = 0
   var dlBtn = null
@@ -2100,7 +2114,23 @@
     st.index = idx
     refreshListActive()
     var item = st.queue[idx]
-    if (!item || !item.bvid) {
+    if (!item) {
+      setStatus('这一项没有内容，已跳过', 'error')
+      onVideoFailedInCarousel()
+      return
+    }
+    // 番剧条目：正在追按 progress 续看；最近更新/索引按 pid 选集。
+    if (item.kind === 'pgc') {
+      if (!item.seasonId) {
+        setStatus('这一项没有季 ID，已跳过', 'error')
+        onVideoFailedInCarousel()
+        return
+      }
+      var pgcInput = item.epId ? 'ep' + item.epId : 'ss' + item.seasonId
+      loadAndPlay(pgcInput, { pid: Number(item.pid) || 1 })
+      return
+    }
+    if (!item.bvid) {
       setStatus('这一项没有 BV 号，已跳过', 'error')
       onVideoFailedInCarousel()
       return
@@ -2809,6 +2839,7 @@
   // ────────────────────────────── 队列 ──────────────────────────────
 
   function loadQueue() {
+    if (st.source === 'pgc') return loadPgcQueue()
     if (!ROUTES.queue) return Promise.resolve()
     if (st.queueBusy) return Promise.resolve()
     st.queueBusy = true
@@ -2848,6 +2879,63 @@
       function (error) {
         st.queueBusy = false
         setStatus('队列请求失败：' + (error && error.message ? error.message : error), 'error')
+      },
+    )
+  }
+
+  /** 列表页「番剧」来源：正在追 / 最近更新 / 索引。 */
+  function loadPgcQueue() {
+    if (!ROUTES.pgc) {
+      setStatus('当前宿主不支持番剧列表（请升级插件）', 'error')
+      return Promise.resolve()
+    }
+    if (st.queueBusy) return Promise.resolve()
+    st.queueBusy = true
+    var modeText =
+      st.pgcMode === 'follow' ? '正在追' : st.pgcMode === 'update' ? '最近更新' : '索引'
+    setStatus('加载番剧' + modeText + '…', '')
+    var count = Math.min(Math.max(Number(st.count) || 12, 1), 20)
+    var q =
+      ROUTES.pgc +
+      '?mode=' +
+      encodeURIComponent(st.pgcMode) +
+      '&page=' +
+      st.pgcPage +
+      '&count=' +
+      count
+    if (st.pgcMode === 'follow') {
+      q += '&type=' + (Number(st.pgcFollowType) === 2 ? 2 : 1)
+    } else {
+      q +=
+        '&seasonType=' +
+        (Number(st.pgcSeasonType) || 1) +
+        '&order=' +
+        (Number(st.pgcOrder) || 0)
+    }
+    return fetchJson(q, { cache: 'no-store' }).then(
+      function (data) {
+        st.queueBusy = false
+        if (!data || data.ok !== true) {
+          setStatus((data && data.error) || '番剧列表加载失败', 'error')
+          return
+        }
+        st.pgcNeedAuth = data.needAuth === true
+        st.pgcHasMore = data.hasMore === true
+        st.queue = Array.isArray(data.list) ? data.list : []
+        st.index = -1
+        renderList()
+        syncButtons()
+        if (st.pgcNeedAuth) {
+          setStatus('正在追需先登录（点「账号」→「二维码登录」）', 'error')
+        } else if (!st.queue.length) {
+          setStatus('这个分类暂时没有内容', '')
+        } else {
+          setStatus('已加载 ' + st.queue.length + ' 部番剧', 'ok')
+        }
+      },
+      function (error) {
+        st.queueBusy = false
+        setStatus('番剧列表请求失败：' + (error && error.message ? error.message : error), 'error')
       },
     )
   }
@@ -2930,6 +3018,11 @@
     return {
       source: st.source,
       danceupSort: st.danceupSort || 'pubdate',
+      pgcMode: st.pgcMode,
+      pgcFollowType: st.pgcFollowType,
+      pgcSeasonType: st.pgcSeasonType,
+      pgcOrder: st.pgcOrder,
+      pgcPage: st.pgcPage,
       sourcePicked: st.sourcePicked === true,
       count: st.count,
       carousel: st.carousel,
@@ -3028,12 +3121,17 @@
         var s = data && data.state
         if (!isObj(s)) return
         st.source =
-          s.source === 'ranking' || s.source === 'danceup' || s.source === 'feed' || s.source === 'popular'
+          s.source === 'ranking' || s.source === 'danceup' || s.source === 'feed' || s.source === 'pgc' || s.source === 'popular'
             ? s.source
             : s.source === 'dance'
               ? 'danceup' // 旧版「舞蹈区」已移除，归并到宅舞区
               : st.source
         st.danceupSort = ['totalrank', 'click', 'pubdate', 'dm', 'stow'].indexOf(s.danceupSort) >= 0 ? s.danceupSort : 'pubdate'
+        st.pgcMode = s.pgcMode === 'follow' || s.pgcMode === 'update' ? s.pgcMode : 'index'
+        st.pgcFollowType = Number(s.pgcFollowType) === 2 ? 2 : 1
+        st.pgcSeasonType = [1, 2, 3, 4, 5].indexOf(Number(s.pgcSeasonType)) >= 0 ? Number(s.pgcSeasonType) : 1
+        st.pgcOrder = [0, 1, 2, 3].indexOf(Number(s.pgcOrder)) >= 0 ? Number(s.pgcOrder) : 0
+        st.pgcPage = Math.max(1, Math.floor(Number(s.pgcPage) || 1))
         st.sourcePicked = s.sourcePicked === true
         st.count = num(s.count, st.count, 1, 30)
         st.carousel = s.carousel === true
@@ -3986,6 +4084,125 @@
     updateProgressUi()
   }
 
+  /** 番剧来源下的模式/分类/排序/换一批（source≠pgc 时隐藏）。 */
+  function renderPgcBar() {
+    if (pgcBar === null) return
+    if (st.source !== 'pgc') {
+      if (pgcBarSig !== 'hidden') {
+        pgcBarSig = 'hidden'
+        pgcBar.textContent = ''
+        pgcBar.setAttribute('hidden', '')
+      }
+      return
+    }
+    // syncButtons 会被频繁调用；签名没变就不重建，避免播放结束/切P 时无谓的 DOM 重建。
+    var sig = [
+      st.pgcMode,
+      st.pgcFollowType,
+      st.pgcSeasonType,
+      st.pgcOrder,
+      st.queueBusy ? 'busy' : 'idle',
+    ].join('|')
+    if (sig === pgcBarSig) return
+    pgcBarSig = sig
+    pgcBar.textContent = ''
+    pgcBar.removeAttribute('hidden')
+    var modeRow = el('div', 'dsbili-btnrow')
+    var modes = [
+      { id: 'follow', label: '正在追' },
+      { id: 'update', label: '最近更新' },
+      { id: 'index', label: '索引' },
+    ]
+    for (var mi = 0; mi < modes.length; mi += 1) {
+      ;(function (m) {
+        var btn = el('button', 'dsbili-btn', m.label)
+        btn.setAttribute('data-pgc-mode', m.id)
+        btn.setAttribute('data-on', st.pgcMode === m.id ? '1' : '0')
+        btn.addEventListener('click', function () {
+          if (st.pgcMode === m.id) return
+          st.pgcMode = m.id
+          st.pgcPage = 1
+          syncButtons()
+          loadQueue()
+          persist()
+        })
+        modeRow.appendChild(btn)
+      })(modes[mi])
+    }
+    pgcBar.appendChild(modeRow)
+
+    var catRow = el('div', 'dsbili-btnrow')
+    var cats =
+      st.pgcMode === 'follow'
+        ? [
+            { v: 1, label: '番剧' },
+            { v: 2, label: '影视' },
+          ]
+        : [
+            { v: 1, label: '番剧' },
+            { v: 2, label: '电影' },
+            { v: 3, label: '纪录片' },
+            { v: 4, label: '国创' },
+            { v: 5, label: '电视剧' },
+          ]
+    var currentCat = st.pgcMode === 'follow' ? Number(st.pgcFollowType) : Number(st.pgcSeasonType)
+    for (var ci = 0; ci < cats.length; ci += 1) {
+      ;(function (c) {
+        var btn = el('button', 'dsbili-btn', c.label)
+        btn.setAttribute('data-pgc-cat', String(c.v))
+        btn.setAttribute('data-on', currentCat === c.v ? '1' : '0')
+        btn.addEventListener('click', function () {
+          if (currentCat === c.v) return
+          if (st.pgcMode === 'follow') st.pgcFollowType = c.v
+          else st.pgcSeasonType = c.v
+          st.pgcPage = 1
+          syncButtons()
+          loadQueue()
+          persist()
+        })
+        catRow.appendChild(btn)
+      })(cats[ci])
+    }
+    pgcBar.appendChild(catRow)
+
+    var ctrl = el('div', 'dsbili-btnrow')
+    if (st.pgcMode === 'index') {
+      var sel = el('select', 'dsbili-sort')
+      sel.setAttribute('title', '排序：综合 / 最多播放 / 最近更新 / 最高评分')
+      var orders = [
+        { v: 0, label: '综合排序' },
+        { v: 1, label: '最多播放' },
+        { v: 2, label: '最近更新' },
+        { v: 3, label: '最高评分' },
+      ]
+      for (var oi = 0; oi < orders.length; oi += 1) {
+        var opt = el('option', '', orders[oi].label)
+        opt.value = String(orders[oi].v)
+        sel.appendChild(opt)
+      }
+      sel.value = String(Number(st.pgcOrder) || 0)
+      sel.addEventListener('change', function () {
+        st.pgcOrder = Number(sel.value) || 0
+        st.pgcPage = 1
+        syncButtons()
+        loadQueue()
+        persist()
+      })
+      ctrl.appendChild(sel)
+    }
+    var moreBtn = el('button', 'dsbili-btn', '换一批')
+    moreBtn.setAttribute('title', '拉取下一页；到底后回到第一页')
+    moreBtn.disabled = st.queueBusy
+    moreBtn.addEventListener('click', function () {
+      st.pgcPage = st.pgcHasMore ? st.pgcPage + 1 : 1
+      syncButtons()
+      loadQueue()
+      persist()
+    })
+    ctrl.appendChild(moreBtn)
+    pgcBar.appendChild(ctrl)
+  }
+
   function syncButtons() {
     // 互斥不变量自愈:单曲循环与列表连播在任何入口(toggle/恢复/未来新代码)都不允许
     // 同时为真——以「列表连播」优先(与 onEnded 的收尾顺序一致)。正常流程无感。
@@ -4056,6 +4273,8 @@
       }
     }
     if (srcFeed !== null) srcFeed.setAttribute('aria-pressed', st.source === 'feed' ? 'true' : 'false')
+    if (srcPgc !== null) srcPgc.setAttribute('aria-pressed', st.source === 'pgc' ? 'true' : 'false')
+    renderPgcBar()
     if (surfaceVal !== null) surfaceVal.textContent = Math.round(st.surface * 100) + '%'
     if (veilVal !== null) veilVal.textContent = Math.round(st.veil * 100) + '%'
     if (volRange !== null) volRange.value = String(Math.round(st.volume * 100))
@@ -4078,7 +4297,13 @@
     if (listEl === null) return
     listEl.textContent = ''
     if (!st.queue.length) {
-      var empty = el('div', 'dsbili-item', '（队列为空）')
+      var emptyText =
+        st.source === 'pgc'
+          ? st.pgcNeedAuth
+            ? '（登录后可看「正在追」）'
+            : '（番剧列表为空，换个分类/刷新试试）'
+          : '（队列为空）'
+      var empty = el('div', 'dsbili-item', emptyText)
       empty.style.cursor = 'default'
       empty.style.opacity = '0.5'
       listEl.appendChild(empty)
@@ -4087,13 +4312,34 @@
     for (var i = 0; i < st.queue.length; i += 1) {
       ;(function (idx) {
         var item = st.queue[idx]
-        var row = el('div', 'dsbili-item')
+        var isPgc = item && item.kind === 'pgc'
+        var row = el('div', isPgc ? 'dsbili-item dsbili-item-pgc' : 'dsbili-item')
         row.setAttribute('data-index', String(idx))
+        if (isPgc) row.setAttribute('data-kind', 'pgc')
         if (idx === st.index) row.setAttribute('data-active', '1')
         var indexEl = el('span', 'dsbili-item-index', String(idx + 1))
-        var titleNode = el('span', 'dsbili-item-title', item.title || item.bvid || '(无标题)')
         row.appendChild(indexEl)
-        row.appendChild(titleNode)
+        if (isPgc) {
+          var cover = el('img', 'dsbili-item-cover')
+          cover.alt = ''
+          cover.setAttribute('loading', 'lazy')
+          cover.setAttribute('referrerpolicy', 'no-referrer')
+          if (item.cover) cover.src = item.cover
+          else cover.style.display = 'none'
+          row.appendChild(cover)
+          var bodyEl = el('div', 'dsbili-item-body')
+          bodyEl.appendChild(el('span', 'dsbili-item-title', item.title || 'ss' + item.seasonId))
+          var subParts = []
+          if (item.subtitle) subParts.push(item.subtitle)
+          if (item.updateText && item.updateText !== item.subtitle) subParts.push(item.updateText)
+          if (item.orderText) subParts.push(item.orderText)
+          if (subParts.length) bodyEl.appendChild(el('span', 'dsbili-item-sub', subParts.join(' · ')))
+          if (item.badge) bodyEl.appendChild(el('span', 'dsbili-item-badge', item.badge))
+          row.appendChild(bodyEl)
+        } else {
+          var titleNode = el('span', 'dsbili-item-title', item.title || item.bvid || '(无标题)')
+          row.appendChild(titleNode)
+        }
         row.addEventListener('click', function () {
           playQueueIndex(idx)
         })
@@ -4261,6 +4507,46 @@
     // 正片选集
     if (pages.length <= 1) {
       pageWrap.setAttribute('hidden', '')
+    } else if (isPgc && pages.length > 120) {
+      // 长篇剧（如「外来媳妇本地郎」4000+ 集）不能渲染几千个按钮：改为
+      // 「上一话 / 第N话 / 共M话 / 跳集」紧凑控件，避免主线程卡死、点了像没反应。
+      pageWrap.removeAttribute('hidden')
+      pageWrap.appendChild(el('span', 'dsbili-rowhead-span', '选集'))
+      var curPage = Math.max(1, Math.min(Number(st.pid) || 1, pages.length))
+      pageWrap.appendChild(el('span', 'dsbili-page-info', '第' + curPage + '话 / 共' + pages.length + '话'))
+      var prevPageBtn = el('button', 'dsbili-btn', '上一话')
+      prevPageBtn.disabled = curPage <= 1
+      prevPageBtn.addEventListener('click', function () {
+        if (st.current === null) return
+        playPage(curPage - 1)
+      })
+      pageWrap.appendChild(prevPageBtn)
+      var nextPageBtn = el('button', 'dsbili-btn', '下一话')
+      nextPageBtn.disabled = curPage >= pages.length
+      nextPageBtn.addEventListener('click', function () {
+        if (st.current === null) return
+        playPage(curPage + 1)
+      })
+      pageWrap.appendChild(nextPageBtn)
+      var jumpInput = el('input', 'dsbili-page-jump')
+      jumpInput.type = 'number'
+      jumpInput.min = '1'
+      jumpInput.max = String(pages.length)
+      jumpInput.value = String(curPage)
+      jumpInput.setAttribute('title', '输入集号后按回车/点「跳集」')
+      var jumpTo = function () {
+        if (st.current === null) return
+        var n = Math.max(1, Math.min(Number(jumpInput.value) || 1, pages.length))
+        jumpInput.value = String(n)
+        playPage(n)
+      }
+      jumpInput.addEventListener('keydown', function (ev) {
+        if (ev && ev.key === 'Enter') jumpTo()
+      })
+      pageWrap.appendChild(jumpInput)
+      var jumpBtn = el('button', 'dsbili-btn', '跳集')
+      jumpBtn.addEventListener('click', jumpTo)
+      pageWrap.appendChild(jumpBtn)
     } else {
       pageWrap.removeAttribute('hidden')
       var head = el('span', 'dsbili-rowhead-span', isPgc ? '选集' : '分P')
@@ -5267,7 +5553,7 @@
     carouselBtn.setAttribute('title', '放完当前视频自动播列表下一支（与「单曲循环」互斥）')
     carouselBtn.addEventListener('click', toggleCarousel)
     var refreshBtn = el('button', 'dsbili-btn', '🔄 刷新列表')
-    refreshBtn.setAttribute('title', '重新拉取当前来源（热门/排行榜/首页推荐）的列表')
+    refreshBtn.setAttribute('title', '重新拉取当前来源（热门/排行榜/首页推荐/番剧）的列表')
     refreshBtn.addEventListener('click', function () {
       st.index = -1
       loadQueue()
@@ -5325,9 +5611,26 @@
       loadQueue()
       persist()
     })
+    srcPgc = el('button', 'dsbili-btn', '番剧')
+    srcPgc.id = 'dsbili-src-pgc'
+    srcPgc.setAttribute('title', '番剧列表：正在追 / 最近更新 / 索引（点击后在上方选择模式）')
+    srcPgc.addEventListener('click', function () {
+      if (!ROUTES.pgc) {
+        setStatus('当前宿主不支持番剧列表（请升级插件）', 'error')
+        return
+      }
+      st.source = 'pgc'
+      st.sourcePicked = true
+      st.index = -1
+      st.pgcPage = 1
+      syncButtons()
+      loadQueue()
+      persist()
+    })
     row4.appendChild(srcFeed)
     row4.appendChild(srcPopular)
     row4.appendChild(srcRanking)
+    row4.appendChild(srcPgc)
     // 宅舞区单独一行：来源按钮 + 排序下拉（对齐 B 站搜索原版排序项）。
     var row4b = el('div', 'dsbili-btnrow')
     row4b.appendChild(srcDanceUp)
@@ -5548,6 +5851,12 @@
     pane('queue').appendChild(row3)
     pane('queue').appendChild(row4)
     pane('queue').appendChild(row4b)
+
+    // 番剧来源的模式/分类/排序行（source=pgc 时才显示）
+    pgcBar = el('div', 'dsbili-pgcbar')
+    pgcBar.setAttribute('hidden', '')
+    pane('queue').appendChild(pgcBar)
+    renderPgcBar()
 
     // 列表
     listEl = el('div', 'dsbili-list')

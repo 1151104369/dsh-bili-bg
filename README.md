@@ -10,6 +10,13 @@
   - 选集按钮会把平台的 **会员 / 限免 / 付费** 标记用小标签显示出来，点之前就能看出哪集要大会员。
   - **预告 / 花絮 / PV / 声优节目**（`season.section`）在选集下面单独一行，按分组标题列出，
     可单独播放/下载；它们不占正片「第N话」序号，播完也不会自动跳下一话。
+  - **列表页「番剧」入口**（0.15.0）：来源切到「番剧」后可选 **正在追 / 最近更新 / 索引**：
+    - 正在追（需登录）：分「番剧 / 影视」，显示封面、看到第N话、更新至第N话和会员角标，
+      点击按上次进度续看；
+    - 最近更新：五个分类（番剧/电影/纪录片/国创/电视剧），显示「更新至第N话」，点击播最新一话；
+    - 索引：分类 + 排序（综合/最多播放/最近更新/最高评分）+「换一批」翻页，点击从第一集开始。
+    - 超长篇剧（几千集，如《外来媳妇本地郎》）的选集自动切换成紧凑控件：上一话 / 下一话 /
+      输入集号跳集，不会一次渲染几千个按钮导致面板卡死。
   - 免费集：可切清晰度、可下载 mp4、可仅下音频；整季入口默认从第 1 集开始，点哪集播哪集。
   - **快进/拖动**：免费集走 DASH+MSE，可正常拖进度；会员试看这类「只有单文件」的源，
     即使 `seekable` 看起来有值，`dsh-app` 也可能吞掉 seek 的 Range 请求，所以拖动会**按需把
@@ -141,7 +148,7 @@ plugin_manager install_bundle  target: dsh-bili-bg
 
 ```
 index.js            宿主插件：注入行 + 路由（config/play/media/queue/state/auth/download/browse）
-lib/bili.js         B 站接口客户端 + 带 Range 的本地播放流代理 + DASH 分轨解析(登录高清) + 首页推荐(feed) + PGC 番剧(季/集/试看判定)
+lib/bili.js         B 站接口客户端 + 带 Range 的本地播放流代理 + DASH 分轨解析(登录高清) + 首页推荐(feed) + PGC 番剧(季/集/试看判定/追番与索引列表)
 lib/auth.js         二维码登录、Cookie 持久化（收紧权限）、账号信息、退出
 lib/wbi.js          WBI 签名（mixin key + w_rid，首页推荐接口必需）
 lib/qr.js           纯 Node 内建 MIT 二维码编码 + PNG 渲染（无需再登录态二维码图）
@@ -152,7 +159,7 @@ lib/save-dialog.js  Windows「另存为」对话框（PowerShell + WinForms，�
 lib/injections.js   webserver/index-inject 结构化注入行
 lib/danmaku.js      弹幕获取：按 cid 拉 gzip/deflate 压缩 XML 并解析成前端可渲染数组（宿主侧）
 lib/update.js       检查更新：对比 GitHub master 的 package.json 版本 + 外部 URL 白名单
-runtime/skin.js     浏览器端：背景层 + 悬浮胶囊 + 控制面板 + 账号区 + 进度/倍速/清屏 + 高清开关 + 分P/选集 + 弹幕 + 静音墙纸
+runtime/skin.js     浏览器端：背景层 + 悬浮胶囊 + 控制面板 + 账号区 + 进度/倍速/清屏 + 高清开关 + 分P/选集 + 番剧列表 + 弹幕 + 静音墙纸
 runtime/dash.js     浏览器端 MSE DASH 播放器：init-先+mof 索引 seek+两轨对称回收+降级回退（独立模块）
 runtime/skin.css    样式
 tests/smoke.mjs     宿主冒烟（临时 DSH_HOME，不碰真实状态）
@@ -227,7 +234,8 @@ tests/mse.mjs       MSE 播放器单测（ISO-BMFF 解析 + 装配/回退）
 6. **✅ 弹幕**：宿主取弹幕 XML + 前端 canvas 氛围浮层（0.9.0）
 7. **✅ 纯氛围静音墙纸模式**（0.9.0）
 8. **✅ 番剧/电影/纪录片/国创/电视剧（PGC）**：ep/ss/md 解析、免费集播放与下载、会员集试看标注 + 大会员完整 DASH（0.14.0）
-9. 4K / 杜比、自适应码率（ABR）、合集
+9. **✅ 列表页番剧入口**：正在追 / 最近更新 / 索引，分类与排序、封面/更新信息、续看与翻页（0.15.0）
+10. 4K / 杜比、自适应码率（ABR）、合集
 
 ## 开发
 

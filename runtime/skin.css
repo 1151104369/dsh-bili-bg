@@ -548,6 +548,26 @@ body:not([data-ds-dark-theme]) .dsbili-sort option {
   min-width: 30px;
   padding: 4px 8px;
 }
+/* 超长篇剧（几千集）用紧凑「上一话/下一话/跳集」，不再渲染几千个按钮 */
+.dsbili-page-info {
+  font-size: 11px;
+  opacity: 0.7;
+  white-space: nowrap;
+}
+.dsbili-page-jump {
+  width: 64px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+  font-size: 11px;
+  font-family: inherit;
+}
+body:not([data-ds-dark-theme]) .dsbili-page-jump {
+  border-color: rgba(20, 30, 45, 0.12);
+  background: rgba(20, 30, 45, 0.05);
+}
 
 /* 番剧预告/花絮/PV：独立一行，不混进正片「第N话」选集 */
 .dsbili-sections {
@@ -906,6 +926,56 @@ body:not([data-ds-dark-theme]) .dsbili-item:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 番剧列表：封面 + 标题/更新信息 + 会员角标 */
+.dsbili-item-pgc {
+  align-items: flex-start;
+}
+.dsbili-item-cover {
+  flex: 0 0 auto;
+  width: 44px;
+  height: 29px;
+  border-radius: 4px;
+  object-fit: cover;
+  background: rgba(255, 255, 255, 0.06);
+}
+.dsbili-item-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.dsbili-item-body .dsbili-item-title {
+  width: 100%;
+}
+.dsbili-item-sub {
+  font-size: 10px;
+  opacity: 0.62;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsbili-item-badge {
+  align-self: flex-start;
+  font-size: 9px;
+  line-height: 1.5;
+  padding: 0 4px;
+  border-radius: 4px;
+  color: #fb7299;
+  background: rgba(251, 114, 153, 0.16);
+}
+
+/* 番剧来源的模式/分类/排序行 */
+.dsbili-pgcbar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+}
+.dsbili-pgcbar[hidden] {
+  display: none;
 }
 
 .dsbili-foot {

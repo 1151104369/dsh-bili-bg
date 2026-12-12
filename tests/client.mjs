@@ -13,6 +13,9 @@ import {
   episodeDurationSeconds,
   qualityHeight,
   pgcFriendlyMessage,
+  parsePgcEpisodeNumber,
+  mapPgcFollowItem,
+  mapPgcIndexItem,
 } from '../lib/bili.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -372,6 +375,32 @@ function ok(name, cond, extra) {
   ok('pgc friendly code -10403', pgcFriendlyMessage(-10403, '') === '本地区不可看')
   ok('pgc friendly code 600200', pgcFriendlyMessage('600200', '') === '付费内容')
   ok('pgc qn 80 height 1080', qualityHeight(80) === 1080 && qualityHeight(64) === 720)
+  ok('pgc parse progress episode', parsePgcEpisodeNumber('看到第181话 2:31') === 181, parsePgcEpisodeNumber('看到第181话 2:31'))
+  ok('pgc parse update episode', parsePgcEpisodeNumber('更新至第204话') === 204 && parsePgcEpisodeNumber('全26话') === 26)
+  ok('pgc parse movie full has no episode number', parsePgcEpisodeNumber('全片') === 0 && parsePgcEpisodeNumber('2020年3月6日上映') === 0)
+  {
+    const f = mapPgcFollowItem(
+      {
+        season_id: 1,
+        title: '追番测试',
+        cover: 'http://i0.hdslb.com/x.jpg',
+        progress: '看到第3话 1:00',
+        new_ep: { index_show: '更新至第5话' },
+        badge: '会员',
+      },
+      1,
+    )
+    ok(
+      'pgc follow mapper: progress → pid, https cover, update text',
+      f.kind === 'pgc' && f.pid === 3 && f.cover.indexOf('https://') === 0 && f.updateText === '更新至第5话' && f.badge === '会员',
+      f,
+    )
+    const up = mapPgcIndexItem({ season_id: 2, title: '更新测试', index_show: '更新至第9话', order: '1亿播放', score: '9.0', season_type: 1 }, 'update')
+    const all = mapPgcIndexItem({ season_id: 2, title: '索引测试', index_show: '全26话', season_type: 1 }, 'index')
+    ok('pgc index mapper: update plays latest, index plays first', up.pid === 9 && all.pid === 1 && up.orderText.includes('1亿播放'), { up, all })
+    const movie = mapPgcIndexItem({ season_id: 3, title: '电影', index_show: '2020年3月6日上映', season_type: 2 }, 'update')
+    ok('pgc index mapper: movie has no episode number → pid 1', movie.pid === 1 && movie.seasonType === 2, movie)
+  }
 }
 
 ok('panel built', !!panel)
@@ -2026,6 +2055,272 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   await new Promise((r) => setTimeout(r, 700))
   ok('pgc state persists epId for resume', !!pgcLastState && pgcLastState.epId === 123 && pgcLastState.pgc === true, pgcLastState)
   pgcApi.teardown()
+}
+
+// ── 0.15.0 列表页「番剧」来源：正在追 / 最近更新 / 索引 ──
+{
+  const doc = makeDocument()
+  const pgcCalls = []
+  const playCalls = []
+  function pgcFetch(url, opts) {
+    const u = String(url)
+    const method = opts && opts.method
+    let payload = {}
+    if (u.includes('/auth/status')) payload = { ok: true, loggedIn: true, account: { uname: '追番测试', mid: 1 } }
+    else if (u.includes('/state')) payload = method === 'POST' ? { ok: true } : { ok: true, state: {} }
+    else if (u.includes('/pgc')) {
+      pgcCalls.push(u)
+      const mode = (/[?&]mode=([^&]+)/.exec(u) || [])[1] || 'index'
+      const seasonType = (/[?&]seasonType=(\d+)/.exec(u) || [])[1] || '1'
+      if (mode === 'follow') {
+        payload = {
+          ok: true,
+          mode,
+          needAuth: false,
+          hasMore: false,
+          list: [
+            {
+              kind: 'pgc',
+              seasonId: 28747,
+              title: '凡人修仙传',
+              cover: 'https://x/fanren.jpg',
+              subtitle: '看到第181话 2:31',
+              updateText: '更新至第204话',
+              pid: 181,
+              badge: '出品',
+            },
+          ],
+        }
+      } else if (mode === 'update') {
+        payload = {
+          ok: true,
+          mode,
+          hasMore: true,
+          list: [
+            {
+              kind: 'pgc',
+              seasonId: seasonType === '2' ? 373525 : 26801,
+              title: seasonType === '2' ? '1/2的魔法' : '鬼灭之刃',
+              cover: 'https://x/kimetsu.jpg',
+              subtitle: '更新至第26话',
+              updateText: '更新至第26话',
+              pid: 26,
+              badge: '大会员',
+            },
+          ],
+        }
+      } else {
+        payload = {
+          ok: true,
+          mode,
+          hasMore: true,
+          list: [
+            {
+              kind: 'pgc',
+              seasonId: 26801,
+              title: '鬼灭之刃',
+              cover: 'https://x/kimetsu.jpg',
+              subtitle: '全26话',
+              updateText: '全26话',
+              pid: 1,
+              badge: '大会员',
+              orderText: '12.7亿次播放 · 评分 9.7',
+            },
+            {
+              kind: 'pgc',
+              seasonId: 33378,
+              title: '名侦探柯南',
+              cover: 'https://x/conan.jpg',
+              subtitle: '更新至第1282话',
+              pid: 1,
+              badge: '大会员',
+            },
+          ],
+        }
+      }
+    } else if (u.includes('/play')) {
+      playCalls.push(u)
+      const mEp = /[?&]ep=(\d+)/.exec(u)
+      const mSs = /[?&]ss=(\d+)/.exec(u)
+      const mP = /[?&]p=(\d+)/.exec(u)
+      const pid = mP ? Number(mP[1]) : 1
+      const bigSeason = mSs && mSs[1] === '21288'
+      const pages = bigSeason
+        ? Array.from({ length: 4552 }, (_, i) => ({
+            page: i + 1,
+            epId: 100000 + i,
+            cid: 1,
+            epLabel: '第' + (i + 1) + '话',
+            part: '第' + (i + 1) + '话',
+            duration: 1380,
+          }))
+        : []
+      payload = {
+        ok: true,
+        pgc: true,
+        epId: mEp ? Number(mEp[1]) : 900,
+        seasonId: mSs ? Number(mSs[1]) : 0,
+        cid: 1,
+        pid,
+        title: '番剧测试',
+        epLabel: '第' + pid + '话',
+        duration: 100,
+        trial: false,
+        hd: false,
+        quality: 80,
+        height: 720,
+        src: '/dsh-bili/media?ep=900&cid=1',
+        pages,
+      }
+    } else if (u.includes('/queue')) payload = { ok: true, list: [] }
+    else if (u.includes('/dm')) payload = { ok: true, list: [] }
+    return Promise.resolve({ json: () => Promise.resolve(payload) })
+  }
+  const win = {
+    document: doc,
+    fetch: pgcFetch,
+    setTimeout,
+    clearTimeout,
+    MutationObserver: undefined,
+    setInterval,
+    clearInterval,
+    console,
+    location: { search: '' },
+    navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/122.0 Safari/537.36' },
+    open: function () {
+      return {}
+    },
+    __DSH_BILI_BG__: Object.assign({}, window.__DSH_BILI_BG__, { pgc: '/dsh-bili/pgc' }),
+  }
+  win.window = win
+  win.globalThis = win
+  const runner = new Function(
+    'window',
+    'document',
+    'fetch',
+    'setTimeout',
+    'clearTimeout',
+    'console',
+    code + '\nreturn window.__DSH_BILI_BG_API__;',
+  )
+  const api = runner(win, doc, pgcFetch, setTimeout, clearTimeout, console)
+  await new Promise((r) => setTimeout(r, 160))
+
+  function collectByClass(root, cls) {
+    const out = []
+    ;(function walk(n) {
+      if (!n) return
+      if (String(n.className || '').indexOf(cls) !== -1) out.push(n)
+      for (const c of n.children || []) walk(c)
+    })(root)
+    return out
+  }
+  function findByAttr(root, name, value) {
+    if (!root) return null
+    if (root.getAttribute && root.getAttribute(name) === value) return root
+    for (const c of root.children || []) {
+      const hit = findByAttr(c, name, value)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  const srcPgc = findById(doc.body, 'dsbili-src-pgc')
+  ok('pgc entry: 番剧 source button exists', !!srcPgc)
+  srcPgc.emit('click')
+  await new Promise((r) => setTimeout(r, 160))
+  ok('pgc entry: source switches to pgc', api.state.source === 'pgc')
+  ok(
+    'pgc entry: default index request',
+    pgcCalls.some((u) => /[?&]mode=index/.test(u) && /[?&]seasonType=1/.test(u)),
+    pgcCalls[pgcCalls.length - 1],
+  )
+  let rows = collectByClass(doc.body, 'dsbili-item-pgc')
+  ok('pgc entry: renders pgc rows with cover/sub/badge', rows.length === 2 && hasTextIncluding(rows[0], '全26话') && hasTextIncluding(rows[0], '大会员'), rows.length)
+  ok('pgc entry: row has cover image', !!findByClass(rows[0], 'dsbili-item-cover') && String(findByClass(rows[0], 'dsbili-item-cover').src).includes('kimetsu'), findByClass(rows[0], 'dsbili-item-cover') && findByClass(rows[0], 'dsbili-item-cover').src)
+
+  rows[0].emit('click')
+  await new Promise((r) => setTimeout(r, 160))
+  ok(
+    'pgc entry: index row plays ss first episode',
+    playCalls.some((u) => /[?&]ss=26801/.test(u) && /[?&]p=1/.test(u)),
+    playCalls[playCalls.length - 1],
+  )
+
+  const updateBtn = findByAttr(doc.body, 'data-pgc-mode', 'update')
+  updateBtn.emit('click')
+  await new Promise((r) => setTimeout(r, 160))
+  ok('pgc entry: update mode request', pgcCalls.some((u) => /[?&]mode=update/.test(u)), pgcCalls[pgcCalls.length - 1])
+  rows = collectByClass(doc.body, 'dsbili-item-pgc')
+  rows[0].emit('click')
+  await new Promise((r) => setTimeout(r, 160))
+  ok(
+    'pgc entry: update row plays latest episode (p=26)',
+    playCalls.some((u) => /[?&]ss=26801/.test(u) && /[?&]p=26/.test(u)),
+    playCalls[playCalls.length - 1],
+  )
+
+  const movieCat = findByAttr(doc.body, 'data-pgc-cat', '2')
+  movieCat.emit('click')
+  await new Promise((r) => setTimeout(r, 160))
+  ok(
+    'pgc entry: category 电影 requests seasonType=2',
+    pgcCalls.some((u) => /[?&]mode=update/.test(u) && /[?&]seasonType=2/.test(u)),
+    pgcCalls[pgcCalls.length - 1],
+  )
+
+  const indexBtn = findByAttr(doc.body, 'data-pgc-mode', 'index')
+  indexBtn.emit('click')
+  await new Promise((r) => setTimeout(r, 160))
+  const sortSel = findByClass(findByClass(doc.body, 'dsbili-pgcbar'), 'dsbili-sort')
+  ok('pgc entry: index sort selector exists', !!sortSel)
+  if (sortSel) {
+    sortSel.value = '2'
+    sortSel.emit('change')
+    await new Promise((r) => setTimeout(r, 160))
+    ok('pgc entry: sort order=2 request', pgcCalls.some((u) => /[?&]mode=index/.test(u) && /[?&]order=2/.test(u)), pgcCalls[pgcCalls.length - 1])
+  }
+
+  const followBtn = findByAttr(doc.body, 'data-pgc-mode', 'follow')
+  followBtn.emit('click')
+  await new Promise((r) => setTimeout(r, 160))
+  ok(
+    'pgc entry: follow mode requests type=1',
+    pgcCalls.some((u) => /[?&]mode=follow/.test(u) && /[?&]type=1/.test(u)),
+    pgcCalls[pgcCalls.length - 1],
+  )
+  rows = collectByClass(doc.body, 'dsbili-item-pgc')
+  ok('pgc entry: follow row shows progress/update', rows.length === 1 && hasTextIncluding(rows[0], '看到第181话') && hasTextIncluding(rows[0], '更新至第204话'), rows[0] && rows[0].textContent)
+  rows[0].emit('click')
+  await new Promise((r) => setTimeout(r, 160))
+  ok(
+    'pgc entry: follow row resumes at progress (p=181)',
+    playCalls.some((u) => /[?&]ss=28747/.test(u) && /[?&]p=181/.test(u)),
+    playCalls[playCalls.length - 1],
+  )
+
+  // 超长篇剧（4000+ 集）不能渲染几千个按钮：使用紧凑「上一话/下一话/跳集」。
+  api.play('ss21288')
+  await new Promise((r) => setTimeout(r, 220))
+  const pageInfo = findByClass(doc.body, 'dsbili-page-info')
+  ok(
+    'pgc entry: huge season uses compact episode selector',
+    !!pageInfo && String(pageInfo.textContent).includes('共4552话') && collectByClass(doc.body, 'dsbili-page-btn').length === 0,
+    pageInfo && pageInfo.textContent,
+  )
+  const jumpInput = findByClass(doc.body, 'dsbili-page-jump')
+  ok('pgc entry: huge season has jump input', !!jumpInput)
+  if (jumpInput) {
+    jumpInput.value = '4234'
+    jumpInput.emit('keydown', { key: 'Enter' })
+    await new Promise((r) => setTimeout(r, 180))
+    ok(
+      'pgc entry: huge season jump requests target episode',
+      playCalls.some((u) => /[?&]p=4234/.test(u)),
+      playCalls[playCalls.length - 1],
+    )
+  }
+  api.teardown()
 }
 
 // 清理主 runtime 的轮询定时器，否则下载轮询会让测试进程无法退出。
