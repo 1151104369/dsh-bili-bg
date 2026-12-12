@@ -7,6 +7,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  parseBiliInput,
+  computePgcTrial,
+  episodeDurationSeconds,
+  qualityHeight,
+  pgcFriendlyMessage,
+} from '../lib/bili.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const code = fs.readFileSync(path.join(here, '..', 'runtime', 'skin.js'), 'utf8')
@@ -313,14 +320,58 @@ function hasTextIncluding(node, sub) {
 }
 
 let pass = 0
-function ok(name, cond) {
+function ok(name, cond, extra) {
   if (cond) {
     pass += 1
     console.log('PASS', name)
   } else {
-    console.error('FAIL', name)
+    console.error('FAIL', name, extra === undefined ? '' : JSON.stringify(extra))
     process.exitCode = 1
   }
+}
+
+// ── PGC 离线纯函数：输入解析 / 毫秒时长 / 试看判定 / 错误码文案 ──
+// 番剧 url 里的 ep/ss/md 都要能认出来，同时**不能破坏 BV 号的大小写规则**。
+{
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+  ok('pgc parse plain BV', eq(parseBiliInput('BV1GJ411X7H7'), { kind: 'video', id: 'BV1GJ411X7H7', type: 'bvid' }))
+  ok(
+    'pgc parse BV url keeps case',
+    parseBiliInput('https://www.bilibili.com/video/BV1GJ411X7H7/?p=2').id === 'BV1GJ411X7H7',
+  )
+  ok(
+    'pgc parse BV wins over ep query',
+    parseBiliInput('https://www.bilibili.com/video/BV1GJ411X7H7?ep=999').kind === 'video',
+  )
+  ok('pgc parse ep number', eq(parseBiliInput('ep123'), { kind: 'ep', id: '123', type: 'ep' }))
+  ok(
+    'pgc parse ep url',
+    eq(parseBiliInput('https://www.bilibili.com/bangumi/play/ep826497?from=search'), { kind: 'ep', id: '826497', type: 'ep' }),
+  )
+  ok(
+    'pgc parse ss url',
+    eq(parseBiliInput('https://www.bilibili.com/bangumi/play/ss26801'), { kind: 'season', id: '26801', type: 'ss' }),
+  )
+  ok(
+    'pgc parse md url → season',
+    eq(parseBiliInput('https://www.bilibili.com/bangumi/media/md22718131'), { kind: 'season', id: '22718131', type: 'md' }),
+  )
+  ok('pgc parse ?ep_id=', parseBiliInput('https://x/?ep_id=456').id === '456')
+  ok('pgc parse aid stays video', parseBiliInput('12345').kind === 'video')
+  ok('pgc parse invalid not pgc', parseBiliInput('not-a-bangumi').kind === 'video')
+  ok('pgc episode duration ms→s', episodeDurationSeconds(2938060) === 2938 && episodeDurationSeconds(0) === 0)
+  const trial = computePgcTrial(360193, 1426000, '会员')
+  ok('pgc trial: 6min stream vs 23:46 episode', trial.trial === true && trial.trialSeconds === 360 && trial.fullSeconds === 1426, trial)
+  const full = computePgcTrial(1425213, 1426000, '')
+  ok('pgc full-length stream is not trial', full.trial === false && full.fullSeconds === 1426, full)
+  const noMeta = computePgcTrial(360000, 0, '会员')
+  ok('pgc trial fallback on vip badge without metadata', noMeta.trial === true && noMeta.trialSeconds === 360, noMeta)
+  const shortFree = computePgcTrial(360000, 0, '')
+  ok('pgc short free clip without badge is not trial', shortFree.trial === false)
+  ok('pgc friendly code 87007', pgcFriendlyMessage(87007, '') === '需要大会员')
+  ok('pgc friendly code -10403', pgcFriendlyMessage(-10403, '') === '本地区不可看')
+  ok('pgc friendly code 600200', pgcFriendlyMessage('600200', '') === '付费内容')
+  ok('pgc qn 80 height 1080', qualityHeight(80) === 1080 && qualityHeight(64) === 720)
 }
 
 ok('panel built', !!panel)
@@ -664,7 +715,9 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   const hdDoc = makeDocument()
   // 伪造一个可用的 MSE 播放器：create 记下 tracks，加载后立刻 onStatus('ready')。
   const playerCalls = []
+  const dashOpts = []
   function FakeDashPlayer(opts) {
+    dashOpts.push(opts)
     if (opts && typeof opts.onStatus === 'function') {
       // 异步触发 ready，模拟 MSE 就绪
       setTimeout(() => opts.onStatus('ready'), 10)
@@ -693,9 +746,11 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   let hdServerFallback = false
   // 记录每次 /play 请求 URL(断言关高清=锁 720P 档的 qn)
   const hdPlayUrls = []
+  const hdMediaCalls = []
   function hdFetch(url, opts) {
     const u = String(url)
     if (u.includes('/play')) hdPlayUrls.push(u)
+    if (u.includes('/media')) hdMediaCalls.push(u)
     let payload = {}
     if (u.includes('/auth/status')) payload = { ok: true, ...hdAuth }
     else if (u.includes('/state')) {
@@ -815,6 +870,27 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   await new Promise((r) => setTimeout(r, 140))
   ok('hd enabled after toggle', hdApi.state.hd === true)
   ok('hd effective (MSE ready) after load', hdApi.state.hdEffective === true)
+  ok(
+    'mse horizon adapts to short video (200s → 60s, not 240s)',
+    !!dashOpts[0] && Number(dashOpts[0].horizon) === 60,
+    dashOpts[0] && dashOpts[0].horizon,
+  )
+  // dsh-app 可能吞掉 Range 头：客户端必须把范围同时写进 `_br` 查询参数，宿主才稳定 206。
+  {
+    const opt = dashOpts[dashOpts.length - 1]
+    const before = hdMediaCalls.length
+    if (opt && typeof opt.fetchFn === 'function') {
+      opt.fetchFn('http://127.0.0.1:55999/dsh-bili/media?bvid=BV1HDTEST&cid=1&kind=video&idx=0&qn=80', {
+        headers: { Range: 'bytes=0-1023' },
+      })
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    ok(
+      'dash fetch appends range to _br query',
+      hdMediaCalls.length > before && String(hdMediaCalls[hdMediaCalls.length - 1]).includes('_br=0-1023'),
+      hdMediaCalls[hdMediaCalls.length - 1],
+    )
+  }
   ok('hd player created with two tracks', playerCalls.some((c) => c.kind === 'load' && c.tracks && c.tracks.video && c.tracks.audio))
   ok(
     'hd uses direct mediaBase for fetch',
@@ -1616,6 +1692,340 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
       openedUrls[openedUrls.length - 1],
     )
   }
+}
+
+// ── PGC（番剧）客户端：ep/ss/md 请求参数、选集、试看标注、下载带 ep ──
+{
+  const pgcDoc = makeDocument()
+  const pgcPlayCalls = []
+  const pgcDownBodies = []
+  const pgcBlobRanges = []
+  let pgcLastState = null
+  const PGC_EPS = [
+    { page: 1, epId: 123, cid: 9001, epLabel: '第1话', longTitle: '试炼', part: '第1话 试炼', duration: 1425, badge: '', badgeText: '' },
+    { page: 2, epId: 124, cid: 9002, epLabel: '第2话', longTitle: '出发', part: '第2话 出发', duration: 1430, badge: '会员', badgeText: '会员' },
+    { page: 3, epId: 125, cid: 9003, epLabel: '第3话', longTitle: '相遇', part: '第3话 相遇', duration: 1400, badge: '限免', badgeText: '限免' },
+  ]
+  const PGC_SECTIONS = [
+    {
+      title: '预告其他',
+      type: 1,
+      episodes: [
+        { page: 0, epId: 200, cid: 9200, epLabel: 'PV', title: 'PV', longTitle: '', part: 'PV', duration: 53, badge: '', badgeText: '', section: true, sectionTitle: '预告其他' },
+        { page: 0, epId: 201, cid: 9201, epLabel: 'OP', title: 'OP', longTitle: 'LiSA「紅蓮華」', part: 'OP LiSA「紅蓮華」', duration: 236, badge: '', badgeText: '', section: true, sectionTitle: '预告其他' },
+      ],
+    },
+    {
+      title: '其他',
+      type: 2,
+      episodes: [
+        { page: 0, epId: 202, cid: 9202, epLabel: 'PV3', title: 'PV3', longTitle: '第三支预告', part: 'PV3 第三支预告', duration: 37, badge: '', badgeText: '', section: true, sectionTitle: '其他' },
+      ],
+    },
+  ]
+  function pgcFetch(url, opts) {
+    const u = String(url)
+    const method = opts && opts.method
+    let payload = {}
+    if (u.includes('/auth/status')) payload = { ok: true, loggedIn: false, account: null }
+    else if (u.includes('/state')) {
+      if (method === 'POST') {
+        try {
+          pgcLastState = JSON.parse(String(opts.body || '{}'))
+        } catch {
+          pgcLastState = {}
+        }
+        payload = { ok: true }
+      } else payload = { ok: true, state: {} }
+    } else if (u.includes('/download') && method === 'POST') {
+      try {
+        pgcDownBodies.push(JSON.parse(String(opts.body || '{}')))
+      } catch {
+        pgcDownBodies.push({})
+      }
+      payload = {
+        ok: true,
+        id: 'dl_pgc',
+        task: { id: 'dl_pgc', status: 'downloading', received: 0, total: 0, pgc: true, epId: 123, epTitle: '第1话 试炼', height: 720 },
+      }
+    } else if (u.includes('/download')) {
+      payload = { ok: true, task: { id: 'dl_pgc', status: 'done', path: '/x.mp4', pgc: true, epTitle: '第1话 试炼' } }
+    } else if (u.includes('/queue')) payload = { ok: true, list: [] }
+    else if (u.includes('/dm')) payload = { ok: true, list: [] }
+    else if (u.includes('/media')) {
+      // 拖动不可 seek 的单文件时，客户端会探针 + 4 段并发 fetch 成 Blob；
+      // 这里模拟 `_br` Range：探针 0-0 返回 content-range，其它段返回对应字节数。
+      const mBr = /[?&]_br=([^&]+)/.exec(u)
+      if (!mBr) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({}),
+          arrayBuffer: () => Promise.resolve(new ArrayBuffer(16)),
+        })
+      }
+      pgcBlobRanges.push(mBr[1])
+      if (mBr[1] === '0-0') {
+        return Promise.resolve({
+          ok: true,
+          status: 206,
+          headers: { get: (n) => (String(n).toLowerCase() === 'content-range' ? 'bytes 0-0/32' : null) },
+          json: () => Promise.resolve({}),
+          arrayBuffer: () => Promise.resolve(new ArrayBuffer(1)),
+        })
+      }
+      const mr = /^(\d+)-(\d+)$/.exec(mBr[1])
+      const len = mr ? Number(mr[2]) - Number(mr[1]) + 1 : 0
+      return Promise.resolve({
+        ok: true,
+        status: 206,
+        json: () => Promise.resolve({}),
+        arrayBuffer: () => Promise.resolve(new ArrayBuffer(len)),
+      })
+    } else if (u.includes('/play')) {
+      pgcPlayCalls.push(u)
+      let ep = 123
+      const mEp = /[?&]ep=(\d+)/.exec(u)
+      if (mEp) ep = Number(mEp[1])
+      const sec = PGC_SECTIONS.reduce((all, g) => all.concat(g.episodes), []).find((x) => x.epId === ep)
+      if (sec) {
+        payload = {
+          ok: true,
+          pgc: true,
+          bvid: '',
+          seasonId: 500,
+          mediaId: 777,
+          epId: ep,
+          cid: sec.cid,
+          pid: 0,
+          epIndex: 0,
+          epLabel: sec.epLabel,
+          epTitle: '预告其他 · ' + sec.part,
+          longTitle: sec.longTitle,
+          section: true,
+          sectionTitle: '预告其他',
+          title: '测试番剧',
+          pages: PGC_EPS,
+          sections: PGC_SECTIONS,
+          duration: sec.duration,
+          fullDuration: sec.duration,
+          trial: false,
+          hd: false,
+          quality: 80,
+          height: 720,
+          src: '/dsh-bili/media?ep=' + ep + '&cid=' + sec.cid,
+        }
+      } else {
+        const idx = ep === 124 ? 2 : ep === 125 ? 3 : 1
+        const page = PGC_EPS[idx - 1]
+        // 会员集无大会员：hd:false + trial，只有单文件 src（和真实 /play 一致）。
+        payload = {
+          ok: true,
+          pgc: true,
+          bvid: '',
+          seasonId: 500,
+          mediaId: 777,
+          epId: ep,
+          cid: page.cid,
+          pid: idx,
+          epIndex: idx,
+          epLabel: page.epLabel,
+          epTitle: page.part,
+          longTitle: page.longTitle,
+          title: '测试番剧',
+          pages: PGC_EPS,
+          sections: PGC_SECTIONS,
+          duration: 360,
+          fullDuration: page.duration,
+          trial: true,
+          trialSeconds: 360,
+          trialReason: '需要大会员',
+          hd: false,
+          quality: 80,
+          height: 720,
+          src: '/dsh-bili/media?ep=' + ep + '&cid=' + page.cid,
+        }
+      }
+    }
+    return Promise.resolve({ json: () => Promise.resolve(payload) })
+  }
+  const pgcWin = {
+    document: pgcDoc,
+    fetch: pgcFetch,
+    setTimeout,
+    clearTimeout,
+    MutationObserver: undefined,
+    setInterval,
+    clearInterval,
+    console,
+    location: { search: '' },
+    navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/122.0 Safari/537.36' },
+    // 拖动不可 seek 的单文件时，客户端会 fetch → Blob → blob: 地址；测试里给最小实现。
+    Blob: globalThis.Blob,
+    URL: {
+      createObjectURL: () => 'blob:pgc-test',
+      revokeObjectURL: () => {},
+    },
+    open: function (url) {
+      openedUrls.push(String(url))
+      return {}
+    },
+    __DSH_BILI_BG__: window.__DSH_BILI_BG__,
+  }
+  pgcWin.window = pgcWin
+  pgcWin.globalThis = pgcWin
+  const pgcRunner = new Function(
+    'window',
+    'document',
+    'fetch',
+    'setTimeout',
+    'clearTimeout',
+    'console',
+    code + '\nreturn window.__DSH_BILI_BG_API__;',
+  )
+  const pgcApi = pgcRunner(pgcWin, pgcDoc, pgcFetch, setTimeout, clearTimeout, console)
+  await new Promise((r) => setTimeout(r, 150))
+
+  function collectByClass(root, cls) {
+    const out = []
+    ;(function walk(n) {
+      if (!n) return
+      if (String(n.className || '').indexOf(cls) !== -1) out.push(n)
+      for (const c of n.children || []) walk(c)
+    })(root)
+    return out
+  }
+
+  pgcApi.play('ep123')
+  await new Promise((r) => setTimeout(r, 150))
+  ok(
+    'pgc ep play request carries ep= and p=',
+    pgcPlayCalls.some((u) => /[?&]ep=123/.test(u)) && pgcPlayCalls.some((u) => /[?&]p=1/.test(u)),
+    pgcPlayCalls,
+  )
+  ok('pgc current marked pgc with epId', !!pgcApi.state.current && pgcApi.state.current.pgc === true && pgcApi.state.current.epId === 123)
+  ok('pgc trial flag propagated to client state', pgcApi.state.trial === true && pgcApi.state.fullDuration === 1425)
+  const pgcFooter = findByClass(pgcDoc.body, 'dsbili-footer')
+  const pgcStatus = pgcFooter ? findByClass(pgcFooter, 'dsbili-status') : null
+  ok('pgc trial status says 试看', !!pgcStatus && String(pgcStatus.textContent).includes('试看'), pgcStatus && pgcStatus.textContent)
+  const pgcProgress = findById(pgcDoc.body, 'dsbili-progress')
+  ok('pgc progress total uses trial length (360s)', !!pgcProgress && Number(pgcProgress.max) === 360, { max: pgcProgress && pgcProgress.max, dur: pgcApi.state.duration, trial: pgcApi.state.trial })
+
+  // 试看/单文件在 dsh-app 下 seekable=0（转发层丢 Content-Length）：拖动时客户端应
+  // 按需整段 fetch 成 Blob 再跳转，而不是只报「不支持拖动」。
+  {
+    const vEl = findById(pgcDoc.body, 'dsbili-video')
+    vEl.load = function () {
+      this.emit('loadedmetadata')
+    }
+    // 模拟「seekable 看起来有值、但转发层吞 seek Range」的真实故障：仍必须走 Blob 兜底。
+    vEl.seekable = { length: 1, start: () => 0, end: () => 360 }
+    pgcProgress.value = '200'
+    pgcProgress.emit('input')
+    pgcProgress.emit('change')
+    await new Promise((r) => setTimeout(r, 300))
+    const vAfter = findById(pgcDoc.body, 'dsbili-video')
+    ok('pgc unseekable single-file seek falls back to blob', String(vAfter.src) === 'blob:pgc-test', vAfter.src)
+    ok('pgc blob seek reports seekable', String(pgcStatus.textContent).includes('可以拖动'), pgcStatus.textContent)
+    ok('pgc blob seek jumps to dropped position', Math.abs(Number(vAfter.currentTime) - 200) < 0.5, vAfter.currentTime)
+    ok(
+      'pgc blob uses probe + 4 parallel _br chunks',
+      pgcBlobRanges.includes('0-0') && pgcBlobRanges.filter((r) => r !== '0-0').length === 4,
+      pgcBlobRanges,
+    )
+  }
+  const pgcPageBtns = collectByClass(pgcDoc.body, 'dsbili-page-btn')
+  ok('pgc episode list rendered as 第N话', pgcPageBtns.length === 3 && pgcPageBtns[0].textContent === '第1话' && pgcPageBtns[1].textContent === '第2话', pgcPageBtns.map((b) => b.textContent))
+  ok('pgc episode title carries long_title', !!pgcPageBtns[0] && String(pgcPageBtns[0].getAttribute('title')).includes('试炼'), pgcPageBtns[0] && pgcPageBtns[0].getAttribute('title'))
+  ok(
+    'pgc member episode marked with badge',
+    !!pgcPageBtns[1] && pgcPageBtns[1].getAttribute('data-badge') === '会员' && !pgcPageBtns[0].hasAttribute('data-badge'),
+    pgcPageBtns.map((b) => b.getAttribute('data-badge')),
+  )
+  const pgcSectionBtns = collectByClass(pgcDoc.body, 'dsbili-section-btn')
+  const pgcSectionHeads = collectByClass(pgcDoc.body, 'dsbili-section-head')
+  ok(
+    'pgc trailers rendered in section row',
+    pgcSectionBtns.length === 3 &&
+      pgcSectionBtns[0].textContent === 'PV' &&
+      pgcSectionBtns[1].textContent === 'OP' &&
+      pgcSectionHeads.length === 2 &&
+      pgcSectionHeads[0].textContent === '预告其他' &&
+      pgcSectionHeads[1].textContent === '预告/花絮',
+    { btns: pgcSectionBtns.map((b) => b.textContent), heads: pgcSectionHeads.map((h) => h.textContent) },
+  )
+  const pgcMeta = findByClass(pgcDoc.body, 'dsbili-now-meta')
+  ok('pgc detail card shows ep + 试看', !!pgcMeta && String(pgcMeta.textContent).includes('ep123') && String(pgcMeta.textContent).includes('试看'), pgcMeta && pgcMeta.textContent)
+
+  pgcApi.download()
+  await new Promise((r) => setTimeout(r, 100))
+  ok('pgc download request carries ep (no bvid)', pgcDownBodies.length > 0 && pgcDownBodies[0].ep === 123 && !pgcDownBodies[0].bvid, pgcDownBodies[0])
+
+  // 点预告「PV」→ 用 ep=200 解析；section=true、pid=0，正片选集不高亮，也不自动跳下一话。
+  if (pgcSectionBtns[0]) pgcSectionBtns[0].emit('click')
+  await new Promise((r) => setTimeout(r, 160))
+  ok('pgc section click requests its own ep', pgcPlayCalls.some((u) => /[?&]ep=200/.test(u)), pgcPlayCalls[pgcPlayCalls.length - 1])
+  ok(
+    'pgc section playing marked section with pid=0',
+    !!pgcApi.state.current && pgcApi.state.current.section === true && pgcApi.state.pid === 0 && pgcApi.state.current.sectionTitle === '预告其他',
+    { section: pgcApi.state.current && pgcApi.state.current.section, pid: pgcApi.state.pid },
+  )
+  const pageBtnsAfterSection = collectByClass(pgcDoc.body, 'dsbili-page-btn')
+  const sectionBtnsAfter = collectByClass(pgcDoc.body, 'dsbili-section-btn')
+  ok(
+    'pgc section active, no main episode highlighted',
+    !!sectionBtnsAfter[0] &&
+      sectionBtnsAfter[0].getAttribute('data-on') === '1' &&
+      pageBtnsAfterSection.every((b) => b.getAttribute('data-on') !== '1'),
+    { sec: sectionBtnsAfter[0] && sectionBtnsAfter[0].getAttribute('data-on') },
+  )
+  // 预告播完不自动切到「第2话」（只走循环/连播）。
+  {
+    const vEl = findById(pgcDoc.body, 'dsbili-video')
+    const beforeEnd = pgcPlayCalls.length
+    vEl.duration = 53
+    vEl.currentTime = 52.9
+    vEl.paused = false
+    vEl.ended = true
+    pgcApi.state.playing = true
+    pgcApi.state.loop = true
+    pgcApi.endCheck()
+    await new Promise((r) => setTimeout(r, 160))
+    ok('pgc section end does not advance to next episode', pgcPlayCalls.length === beforeEnd, pgcPlayCalls[pgcPlayCalls.length - 1])
+  }
+  // 预告也走同一个下载入口（body.ep=200）。
+  pgcApi.download()
+  await new Promise((r) => setTimeout(r, 100))
+  ok('pgc section download carries its ep', pgcDownBodies.length > 1 && pgcDownBodies[pgcDownBodies.length - 1].ep === 200, pgcDownBodies[pgcDownBodies.length - 1])
+
+  // 点「第2话」按钮 → 用 ep=124 重新解析，pid 跟着更新（section 的 pid=0 不能拦住选集）。
+  if (pageBtnsAfterSection[1]) pageBtnsAfterSection[1].emit('click')
+  await new Promise((r) => setTimeout(r, 160))
+  ok('pgc switching episode requests ep=124', pgcPlayCalls.some((u) => /[?&]ep=124/.test(u)), pgcPlayCalls[pgcPlayCalls.length - 1])
+  ok('pgc switch updates pid to 2', pgcApi.state.pid === 2, pgcApi.state.pid)
+
+  // ss / md 输入分别带 ss= / md= 参数
+  pgcApi.play('https://www.bilibili.com/bangumi/play/ss500')
+  await new Promise((r) => setTimeout(r, 120))
+  ok('pgc ss link requests ss=500', pgcPlayCalls.some((u) => /[?&]ss=500/.test(u)), pgcPlayCalls[pgcPlayCalls.length - 1])
+  pgcApi.play('https://www.bilibili.com/bangumi/media/md777')
+  await new Promise((r) => setTimeout(r, 120))
+  ok('pgc md link requests md=777', pgcPlayCalls.some((u) => /[?&]md=777/.test(u)), pgcPlayCalls[pgcPlayCalls.length - 1])
+
+  // BV 优先：普通视频链接的 query 里带 ep 参数时，不能被当成番剧劫持。
+  pgcApi.play('https://www.bilibili.com/video/BV1GJ411X7H7?ep=999')
+  await new Promise((r) => setTimeout(r, 140))
+  const lastPgcPlay = String(pgcPlayCalls[pgcPlayCalls.length - 1])
+  ok(
+    'pgc detection does not hijack BV links',
+    lastPgcPlay.includes('bvid=') && !/[?&]ep=999/.test(lastPgcPlay),
+    lastPgcPlay,
+  )
+
+  // 续播状态要落 epId（bvid 为空，不能丢）
+  await new Promise((r) => setTimeout(r, 700))
+  ok('pgc state persists epId for resume', !!pgcLastState && pgcLastState.epId === 123 && pgcLastState.pgc === true, pgcLastState)
+  pgcApi.teardown()
 }
 
 // 清理主 runtime 的轮询定时器，否则下载轮询会让测试进程无法退出。

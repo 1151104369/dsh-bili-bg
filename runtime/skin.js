@@ -99,6 +99,46 @@
     // 超过 1 小时用 h:mm:ss，否则保持 m:ss（短视频不加误导性的 0: 前缀）。
     return h > 0 ? h + ':' + mm + ':' + ss : m + ':' + ss
   }
+
+  /**
+   * 识别输入里的 PGC 编号：ep（单集）/ ss（整季）/ md（媒体页）。
+   * 与宿主 lib/bili.js 的 parseBiliInput 同一套规则，避免两边对「什么算番剧」判断不一致。
+   */
+  function pgcRefOf(input) {
+    var s = String(input || '').trim()
+    if (!s) return null
+    // 与宿主一致：BV 号优先。普通视频链接的 query 里若恰好带 ep/ss/md 参数，
+    // 不能被当成番剧（宿主 parseBiliInput 也是先认 BV）。
+    if (/[bB][vV][0-9A-Za-z]+/.test(s)) return null
+    var m = /(?:^|[\/?&#=])(ep|ss|md)(\d+)/i.exec(s)
+    if (!m) {
+      var q = /[?&#](ep|season|media)_id=(\d+)/i.exec(s)
+      if (q) {
+        var key = q[1].toLowerCase()
+        return { type: key === 'ep' ? 'ep' : key === 'media' ? 'md' : 'ss', id: q[2] }
+      }
+      return null
+    }
+    return { type: m[1].toLowerCase(), id: m[2] }
+  }
+
+  /** 当前播放内容的「可重新解析输入」：番剧用 ep<id>，普通视频用 BV 号。 */
+  function currentInput() {
+    if (st.current && st.current.pgc && st.current.epId) return 'ep' + st.current.epId
+    return st.current && st.current.bvid ? st.current.bvid : ''
+  }
+
+  /** 番剧试看提示（"试看 6:00 / 正片 23:45 · 需要大会员"）；非试看返回空串。 */
+  function trialText(data) {
+    if (!data || data.trial !== true) return ''
+    var full = Number(data.fullDuration) || 0
+    return (
+      '试看 ' +
+      formatTime(data.duration) +
+      (full > 0 ? ' / 正片 ' + formatTime(full) : '') +
+      (data.trialReason ? ' · ' + data.trialReason : '')
+    )
+  }
   function isDark() {
     try {
       return !!(doc.body && doc.body.hasAttribute('data-ds-dark-theme'))
@@ -181,6 +221,9 @@
     // 当前分P（1-based）与该视频的分P列表（无分P时 pages=[]）。
     pid: 1,
     pages: [],
+    // 番剧试看：trial=平台只给了试看片段（UI 必须明确标注），fullDuration=正片总长（秒）。
+    trial: false,
+    fullDuration: 0,
     // 纯氛围静音墙纸模式：静音铺满、无感后台播放（音量相关按钮不顶格）。
     wallpaper: false,
     // 弹幕开关：在视频画面下方渲染一个滚动浮层（不影响播放，任何失败自动隐藏）。
@@ -266,6 +309,8 @@
   var progressThumb = null // 自绘滑块圆点（原生 thumb 在部分内核里垂直锚定不可控，自绘保对齐）
   var progressTime = null
   var pageWrap = null
+  // 番剧的预告/花絮/PV（season.section）单独一行，不混进正片「第N话」选集。
+  var sectionWrap = null
   var lastPlaybackPersist = 0
   var accountEl = null
   var qrOverlay = null
@@ -325,6 +370,14 @@
   // 不预热的话「切回 720p」要等 moov 下完（数秒）。预热后切回可命中缓存，几乎是瞬间。
   var warmEl = null
   var warmTimer = null
+  // PGC 单文件/试看：dsh-app 转发层下 <video> 拿不到 seekable（Content-Length 被吞），
+  // 用户拖动时按需把整段下载成 Blob 再跳（Blob 本地可 seek）。仅对番剧单文件启用。
+  var pgcBlobUrl = ''
+  var pgcBlobBusy = false
+  var pgcBlobPromise = null
+  var pgcBlobWanted = null
+  var pgcBlobPct = 0
+  var pgcBlobCtrl = null
   // 单文件加载时，先显示「缓冲中…」，等真正 loadeddata 再显示「正在播放」。
   var playingPending = false
 
@@ -910,6 +963,297 @@
     warmEl = null
   }
 
+  /** 回收「按需/预取的番剧单文件 Blob」（换视频/关闭时释放内存并中止后台下载）。 */
+  function revokePgcBlob() {
+    if (pgcBlobCtrl) {
+      try {
+        pgcBlobCtrl.abort()
+      } catch (e) {
+        /* ignore */
+      }
+      pgcBlobCtrl = null
+    }
+    pgcBlobPromise = null
+    pgcBlobWanted = null
+    pgcBlobPct = 0
+    pgcBlobBusy = false
+    if (pgcBlobUrl) {
+      try {
+        if (global.URL && typeof global.URL.revokeObjectURL === 'function') global.URL.revokeObjectURL(pgcBlobUrl)
+      } catch (e) {
+        /* ignore */
+      }
+      pgcBlobUrl = ''
+    }
+  }
+
+  function pgcBlobStatusText() {
+    return pgcBlobPct > 0
+      ? '片段缓存中 ' + pgcBlobPct + '%…（完成后自动跳转）'
+      : '正在缓存片段，完成后会自动跳转…'
+  }
+
+  /** 把已缓存好的 Blob 换成视频源，并跳到目标时间（播放状态保持）。 */
+  function activatePgcBlob(url, target) {
+    if (video === null || !st.current) return
+    var want = Number(target)
+    if (!isFinite(want)) want = 0
+    var wasPlaying = st.playing === true
+    var done = false
+    var apply = function () {
+      if (done) return
+      done = true
+      try {
+        video.removeEventListener('loadedmetadata', apply)
+      } catch (e) {
+        /* ignore */
+      }
+      try {
+        var dur = isFinite(video.duration) && video.duration > 0 ? video.duration : st.duration
+        video.currentTime = Math.max(0, Math.min(want, dur || want))
+      } catch (e) {
+        /* ignore */
+      }
+      switchingSrc = false
+      if (wasPlaying) tryPlay(!st.muted)
+      setStatus('片段已缓存到本地，可以拖动', 'ok')
+      updateProgressUi()
+    }
+    switchingSrc = true
+    try {
+      video.addEventListener('loadedmetadata', apply)
+      video.src = url
+      video.load && video.load()
+    } catch (e) {
+      apply()
+    }
+    global.setTimeout(apply, 1500) // 兜底：个别内核不派发 loadedmetadata
+  }
+
+  /**
+   * 把当前番剧单文件整段 fetch 成 Blob（带进度，单例）。试看集会在后台预取，
+   * 用户拖动时若已缓存好就秒跳；没缓存好则显示百分比，完成后自动跳到目标。
+   */
+  function fetchPgcBlob() {
+    if (pgcBlobUrl) return Promise.resolve(pgcBlobUrl)
+    if (pgcBlobPromise) return pgcBlobPromise
+    if (!st.current || st.current.pgc !== true || !st.srcRel) return Promise.resolve('')
+    if (typeof global.fetch !== 'function' || typeof global.Blob !== 'function') return Promise.resolve('')
+    if (!global.URL || typeof global.URL.createObjectURL !== 'function') return Promise.resolve('')
+    var src = st.srcRel
+    var ctrl = null
+    try {
+      if (typeof global.AbortController === 'function') ctrl = new global.AbortController()
+    } catch (e) {
+      ctrl = null
+    }
+    pgcBlobCtrl = ctrl
+    pgcBlobBusy = true
+    pgcBlobPct = 0
+    var opts = { cache: 'no-store' }
+    if (ctrl) opts.signal = ctrl.signal
+    var totalBytes = 0
+    var doneBytes = 0
+    function progress(n) {
+      doneBytes += n
+      if (totalBytes > 0) {
+        var pct = Math.min(99, Math.round((doneBytes * 100) / totalBytes))
+        if (pct !== pgcBlobPct) {
+          pgcBlobPct = pct
+          // 只有用户已经在等拖动时才刷状态；后台预取不打扰正在播放的画面。
+          if (pgcBlobWanted !== null) setStatus(pgcBlobStatusText(), '')
+        }
+      }
+    }
+    function finalize(chunks) {
+      if (!st.current || !st.current.pgc || st.srcRel !== src) return ''
+      var blobUrl = global.URL.createObjectURL(new global.Blob(chunks, { type: 'video/mp4' }))
+      if (pgcBlobUrl) {
+        try {
+          global.URL.revokeObjectURL(pgcBlobUrl)
+        } catch (e) {
+          /* ignore */
+        }
+      }
+      pgcBlobUrl = blobUrl
+      pgcBlobPct = 100
+      pgcBlobBusy = false
+      return blobUrl
+    }
+    function readBody(res) {
+      if (!res.body || typeof res.body.getReader !== 'function') {
+        return res.arrayBuffer().then(function (buf) {
+          var all = new Uint8Array(buf)
+          progress(all.length)
+          return all
+        })
+      }
+      var reader = res.body.getReader()
+      var chunks = []
+      var got = 0
+      function step() {
+        return reader.read().then(function (r) {
+          if (r.done) {
+            var out = new Uint8Array(got)
+            var off = 0
+            for (var i = 0; i < chunks.length; i += 1) {
+              out.set(chunks[i], off)
+              off += chunks[i].length
+            }
+            return out
+          }
+          chunks.push(r.value)
+          got += r.value.length
+          progress(r.value.length)
+          return step()
+        })
+      }
+      return step()
+    }
+    function rangeUrl(start, end) {
+      return src + (src.indexOf('?') >= 0 ? '&' : '?') + '_br=' + start + '-' + end
+    }
+    function probeTotal() {
+      return global.fetch(rangeUrl(0, 0), opts).then(function (res) {
+        var total = 0
+        try {
+          var cr = res && res.headers && res.headers.get ? res.headers.get('content-range') : ''
+          var m = /\/(\d+)\s*$/.exec(String(cr || ''))
+          if (m) total = Number(m[1]) || 0
+        } catch (e) {
+          total = 0
+        }
+        try {
+          if (res && res.body && res.body.cancel) res.body.cancel()
+        } catch (e) {
+          /* ignore */
+        }
+        if (!res || !res.ok) throw new Error('http ' + (res && res.status))
+        return total
+      })
+    }
+    function fetchSequential() {
+      return global.fetch(src, opts).then(function (res) {
+        if (!res || !res.ok) throw new Error('http ' + (res && res.status))
+        if (!totalBytes) {
+          try {
+            totalBytes = Number(res.headers && res.headers.get && res.headers.get('content-length')) || 0
+          } catch (e) {
+            totalBytes = 0
+          }
+        }
+        return readBody(res).then(function (u8) {
+          return finalize([u8])
+        })
+      })
+    }
+    function fetchParallel(total) {
+      // 单连接常被 B 站 CDN 限速（实测 ~1MB/s）；拆 4 段并发可把 6 分钟试看的
+      // 44MB 从 ~43s 压到 ~9s。每段用 `_br` 查询参数（宿主已支持）绕开 Range 头被吞。
+      var PARTS = 4
+      var per = Math.ceil(total / PARTS)
+      var parts = []
+      var jobs = []
+      for (var i = 0; i < PARTS; i += 1) {
+        ;(function (idx) {
+          var start = idx * per
+          var end = Math.min(total - 1, (idx + 1) * per - 1)
+          if (start > end) return
+          jobs.push(
+            global.fetch(rangeUrl(start, end), opts).then(function (res) {
+              if (!res || res.status !== 206) {
+                try {
+                  if (res && res.body && res.body.cancel) res.body.cancel()
+                } catch (e) {
+                  /* ignore */
+                }
+                throw new Error('range http ' + (res && res.status))
+              }
+              return readBody(res).then(function (u8) {
+                parts[idx] = u8
+              })
+            }),
+          )
+        })(i)
+      }
+      return Promise.all(jobs).then(function () {
+        return finalize(parts.filter(Boolean))
+      })
+    }
+    pgcBlobPromise = probeTotal()
+      .then(function (total) {
+        totalBytes = total
+        if (total > 0) return fetchParallel(total)
+        return fetchSequential()
+      })
+      .catch(function (e) {
+        if (e && e.name === 'AbortError') throw e
+        // 探针/并发失败（旧宿主不支持 _br、CDN 拒绝某段等）：退回单条整段下载。
+        totalBytes = 0
+        doneBytes = 0
+        pgcBlobPct = 0
+        return fetchSequential()
+      })
+      .then(function (url) {
+        pgcBlobPromise = null
+        pgcBlobCtrl = null
+        var want = pgcBlobWanted
+        pgcBlobWanted = null
+        if (url && want !== null) activatePgcBlob(url, want)
+        return url
+      })
+      .catch(function (e) {
+        pgcBlobPromise = null
+        pgcBlobCtrl = null
+        pgcBlobBusy = false
+        pgcBlobWanted = null
+        if (e && e.name === 'AbortError') return ''
+        setStatus('片段下载失败，仍不能拖动：' + (e && e.message ? e.message : e), 'error')
+        throw e
+      })
+    return pgcBlobPromise
+  }
+
+  /**
+   * 番剧单文件/试看在 dsh-app 下不可靠 seek：拖动时用 Blob（已缓存则秒跳，
+   * 未缓存则后台下载完自动跳到目标）。返回 false 表示无法处理。
+   */
+  function seekViaBlob(target) {
+    if (!st.current || st.current.pgc !== true) return false
+    if (video === null) return false
+    var want = Number(target)
+    if (!isFinite(want)) want = 0
+    if (pgcBlobUrl) {
+      // 已缓存但当前还在播代理源：先换成本地 Blob 再跳。
+      if (String(video.src || '') !== pgcBlobUrl) {
+        activatePgcBlob(pgcBlobUrl, want)
+        return true
+      }
+      try {
+        var dur = isFinite(video.duration) && video.duration > 0 ? video.duration : st.duration
+        video.currentTime = Math.max(0, Math.min(want, dur || want))
+        return true
+      } catch (e) {
+        return false
+      }
+    }
+    if (pgcBlobPromise) {
+      pgcBlobWanted = want
+      setStatus(pgcBlobStatusText(), '')
+      return true
+    }
+    pgcBlobWanted = want
+    setStatus('这个源不能直接拖动，正在缓存片段以便跳转…', '')
+    fetchPgcBlob().catch(noop)
+    return true
+  }
+
+  /** 试看单文件在后台预取成 Blob：用户稍后拖动时不必现等整段下载。 */
+  function prefetchPgcBlob() {
+    if (!st.current || st.current.pgc !== true || st.current.trial !== true) return
+    if (st.hdEffective || pgcBlobUrl || pgcBlobPromise) return
+    fetchPgcBlob().catch(noop)
+  }
   /** 高清稳定播放 2.5s 后再预热（避免和 HD 首屏抢带宽）。 */
   function scheduleWarmSingleFile() {
     if (warmTimer !== null) return
@@ -1085,25 +1429,40 @@
     // 记住本次要用的轨,供 onStatus 里写「1080P」文案。
     var usedHeight = Number(vt.height) || 0
     st.dashHeight = usedHeight
+    // 前向缓冲按视频长度自适应：短视频不再一口气缓存整片（5 分钟视频旧策略会缓 ~265s/40MB），
+    // 长视频仍保留 240s 抗断流；播放点后保留 60s 供回拖/停顿。
+    var horizon = 180
+    if (Number(st.duration) > 0) {
+      horizon = Math.min(240, Math.max(60, Math.round(Number(st.duration) * 0.25)))
+    }
     dashPlayer = lib.create({
       video: video,
       duration: st.duration,
       tracks: tracks,
-      // 前瞻缓冲 240s、播放点后保留 60s：B 站单条 m4s 可达数 GB,不设上限会撑爆 MSE 配额;
-      // 90s 太保守(缓冲条只有一小截,断流容错也短)。720P+音频约 2.5Mbps,240s ≈ 75MB,桌面端无压力。
-      horizon: 240,
+      // 短则 ~60s、长则 240s：在「切清晰度/回拖不重拉」和「别让普通视频缓存太长」之间折中。
+      horizon: horizon,
       evictBehind: 60,
       fetchFn: function (url, init) {
         var rel = url === vAbs ? vRel : url === aAbs ? aRel : null
+        // dsh-app 转发层可能丢掉请求的 Range 头（丢了就变成整条 m4s 200 全量，代理缓冲
+        // 20s 都可能等不到首字节 → MSE 初始化超时）。把范围同时放进 `_br` 查询参数，
+        // 宿主 /media 两个都认；这样即使 Range 头被吞，init/分片仍是 206 小段。
+        function withRangeQuery(u) {
+          var raw = init && init.headers ? init.headers.Range || init.headers.range : ''
+          var m = /^bytes=(.+)$/i.exec(String(raw || ''))
+          if (!m) return u
+          return u + (u.indexOf('?') >= 0 ? '&' : '?') + '_br=' + encodeURIComponent(m[1])
+        }
         // 直连 mediaBase 优先；给它一个较短的超时，卡住（CORS/端口不可达但请求挂着）
         // 就 abort 并立刻改走同源相对地址，而不是干等 20s 看门狗。
         function attempt(u) {
-          if (typeof global.AbortController !== 'function') return global.fetch(u, init)
+          var target = withRangeQuery(u)
+          if (typeof global.AbortController !== 'function') return global.fetch(target, init)
           var ctrl
           try {
             ctrl = new global.AbortController()
           } catch (e) {
-            return global.fetch(u, init)
+            return global.fetch(target, init)
           }
           var timer = global.setTimeout(function () {
             try {
@@ -1113,7 +1472,7 @@
             }
           }, 6000)
           var opts = { cache: 'no-store', headers: init && init.headers ? init.headers : undefined, signal: ctrl.signal }
-          return global.fetch(u, opts).then(
+          return global.fetch(target, opts).then(
             function (res) {
               global.clearTimeout(timer)
               return res
@@ -1263,7 +1622,10 @@
       if (st.focusOff) {
         setStatus('高清专注保持中（点「恢复显示」回来看）', '')
       } else {
-        setStatus('高清播放中（' + (height ? height + 'P' : 'DASH') + '）', 'ok')
+        // 番剧试看即使是分轨也必须在状态栏写「试看」，不能只报高清播放中。
+        var tv = st.trial ? trialText(st.current) : ''
+        if (tv) setStatus(tv + ' · 试看片段高清播放中', '')
+        else setStatus('高清播放中（' + (height ? height + 'P' : 'DASH') + '）', 'ok')
         if (dashWantPlay && video && video.paused) tryPlay(!st.muted)
       }
       syncButtons()
@@ -1310,10 +1672,10 @@
     setStatus('高清不可用：' + st.hdFallback + '，已自动切回 720p 单文件（可再点「高清」重试）', 'error')
     syncButtons()
     syncQuality()
-    if (st.current && st.current.bvid) {
+    if (st.current && currentInput()) {
       if (pos !== null) st.pendingSeek = pos
       switchingSrc = true
-      loadAndPlay(st.current.bvid, { autoPlay: st.playing === true, hd: false })
+      loadAndPlay(currentInput(), { autoPlay: st.playing === true, hd: false })
     }
     // 把回退原因落盘（state.hdDiag），重启/排障时能直接看到卡在哪一步。
     persist()
@@ -1338,7 +1700,8 @@
 
   /** 切换高清开关。 */
   function toggleHd() {
-    if (!st.hd && !st.loggedIn) {
+    // 番剧的 DASH 分轨匿名也能拿到（480p），所以不要求登录；普通 BV 高清仍需登录。
+    if (!st.hd && !st.loggedIn && !(st.current && st.current.pgc === true)) {
       setStatus('高清（1080p+）需先登录（点「账号」→「二维码登录」）', 'error')
       syncQuality()
       return
@@ -1350,15 +1713,15 @@
     if (!st.hd) {
       if (pos !== null) st.pendingSeek = pos
       destroyDash()
-      if (st.current && st.current.bvid) {
+      if (st.current && currentInput()) {
         switchingSrc = true
         // 保持原来的播放/暂停状态，别因为切画质就自动开播或停播。
         var wasPlaying = st.playing === true
-        loadAndPlay(st.current.bvid, { autoPlay: wasPlaying })
+        loadAndPlay(currentInput(), { autoPlay: wasPlaying })
       }
-    } else if (st.current && st.current.bvid) {
+    } else if (st.current && currentInput()) {
       if (pos !== null) st.pendingSeek = pos
-      loadAndPlay(st.current.bvid, { hd: true })
+      loadAndPlay(currentInput(), { hd: true })
     } else {
       // 还没有当前视频：让后续播出的第一支直接上高清（loadAndPlay 缺省跟 st.hd）。
       var typed = inputEl && inputEl.value ? inputEl.value : ''
@@ -1366,7 +1729,7 @@
       else if (st.queue.length) playQueueIndex(st.index < 0 ? 0 : st.index)
       else loadQueue().then(function () {
         if (st.queue.length) playQueueIndex(0)
-        else setStatus('先输入 BV 或加载队列后再开高清', 'error')
+        else setStatus('先输入视频/番剧链接或加载队列后再开高清', 'error')
       })
     }
     persist()
@@ -1396,16 +1759,20 @@
 
   /** 渲染画质控件状态（高清开关文案 + 去重后的清晰度按钮）。 */
   function syncQuality() {
+    var isPgc = !!(st.current && st.current.pgc === true)
     if (hdBtn !== null) {
-      hdBtn.setAttribute('data-on', st.hd ? '1' : '0')
+      hdBtn.setAttribute('data-on', st.hd || (isPgc && st.current.hd === true) ? '1' : '0')
       hdBtn.textContent = st.hd ? '⬆ 高清已开' : '⬆ 高清'
     }
     if (hdStateEl !== null) {
       var label = ''
-      // st.hd 是「用户偏好」，hdFallback 只描述当前视频。偏好开但本视频回退时，
-      // 用「本视频回退 720p」说明范围，避免让人以为开关被关掉了。
-      // 登录态下「关高清」也走 DASH（锁 720P 档）：单文件在转发层下不可 seek。
-      if (!st.hd) {
+      if (isPgc) {
+        // 番剧：DASH 分轨匿名也能拿到（480p），所以不看 st.hd（那是 BV 的登录高清偏好）。
+        if (st.current.trial === true && st.current.hd !== true) label = '试看（单文件）'
+        else if (st.hdEffective) label = (formatLabel(st.current.height) || 'DASH') + ' 高清'
+        else if (st.current.hd === true) label = 'DASH 分轨…'
+        else label = '单文件'
+      } else if (!st.hd) {
         label =
           st.loggedIn === true && st.current && st.current.hd === true
             ? (formatLabel(st.dashHeight) || '720P') + '（DASH 分轨）'
@@ -1419,9 +1786,9 @@
     qualityWrap.textContent = ''
     qualityButtons = []
     var qualities = st.current && Array.isArray(st.hdQualities) ? st.hdQualities : []
-    if (!st.hd) return // 高清没开时不显示清晰度区/提示，保持界面干净
+    if (!st.hd && !isPgc) return // 高清没开时不显示清晰度区/提示，保持界面干净
     if (!qualities.length) {
-      var note = el('span', 'dsbili-hd-note', st.loggedIn ? '该视频暂无更多清晰度分轨' : '登录后可解锁高清')
+      var note = el('span', 'dsbili-hd-note', st.loggedIn || isPgc ? '该内容暂无更多清晰度分轨' : '登录后可解锁高清')
       note.style.opacity = '0.5'
       qualityWrap.appendChild(note)
       return
@@ -1499,26 +1866,46 @@
       return
     }
     var autoPlay = !(opts && opts.autoPlay === false)
+    var query = str(input).trim()
+    if (query === '') {
+      setStatus('请先输入 BV 号 / 视频链接 / 番剧 ep、ss、md 链接', 'error')
+      return
+    }
+    // 换集/换视频：释放上一段「按需下载的 Blob」，避免内存越积越多。
+    revokePgcBlob()
+    // PGC：ep（单集）/ ss（整季）/ md（媒体页）。请求参数跟着输入走，宿主按 ep 解析。
+    var pgc = pgcRefOf(query)
     // wantHd：显式 hd:false = 强制单文件（降级兜底用，绝不回 MSE，避免失败循环）。
     // 登录态下即使「高清关」也优先 DASH（qn 锁 64=720P）：720p 单文件在 dsh-app 转发层
     // 下没有 Content-Length/Range 语义 → seekable 恒空 → 拖进度/续播位置都会被钳到 0
     //（这正是「关高清后拖动从头、重启从头」的根因）；DASH+MSE 的 seek 走 sidx 字节
-    // 偏移，与直连/代理无关。匿名用户拿不到 DASH，仍走单文件顺序播放。
+    // 偏移，与直连/代理无关。匿名用户拿不到 BV 的 DASH，仍走单文件顺序播放。
+    // 番剧不同：匿名也能拿到 480p 的 DASH 分轨，所以同样优先 MSE；试看片段由宿主
+    // 返回 hd:false 的单文件，这里会自然回退。
     var forcedSingle = opts && opts.hd === false
-    var preferDash = !forcedSingle && st.loggedIn === true
-    var wantHd = forcedSingle ? false : opts && typeof opts.hd === 'boolean' ? opts.hd : st.hd === true
+    // 请求参数只看**这次输入**：从番剧切回 BV 时不能沿用「番剧优先 DASH」的判断，
+    // 否则未登录看 BV 会多发一次注定失败的 hd=1 并按回退文案报错。
+    var isPgc = !!pgc
+    var preferDash = !forcedSingle && (st.loggedIn === true || isPgc)
+    var wantHd = forcedSingle ? false : opts && typeof opts.hd === 'boolean' ? opts.hd : isPgc ? true : st.hd === true
     var dashQn = st.hd === true ? st.hdQuality : 64
     var pid = opts && Number(opts.pid) >= 1 ? Number(opts.pid) : (st.pid || 1)
-    var query = str(input).trim()
-    if (query === '') {
-      setStatus('请先输入 BV 号或 bilibili 链接', 'error')
-      return
-    }
     st.busy = true
     setStatus(wantHd || preferDash ? '解析高清源…' : '解析中…', '')
     syncButtons()
-    var playUrl = ROUTES.play + '?bvid=' + encodeURIComponent(query)
-    if (wantHd || preferDash) playUrl += '&hd=1&qn=' + String(preferDash && !wantHd ? dashQn : st.hdQuality)
+    var playUrl
+    if (pgc) {
+      var param = pgc.type === 'md' ? 'md' : pgc.type === 'ss' ? 'ss' : 'ep'
+      playUrl = ROUTES.play + '?' + param + '=' + encodeURIComponent(pgc.id)
+    } else {
+      playUrl = ROUTES.play + '?bvid=' + encodeURIComponent(query)
+    }
+    if (wantHd || preferDash) {
+      playUrl += '&hd=1&qn=' + String(preferDash && !wantHd ? dashQn : st.hdQuality)
+    } else if (isPgc) {
+      // 明确要单文件（MSE 回退/720p）：宿主据此走 fnval=1 的 durl，而不是再给分轨。
+      playUrl += '&hd=0'
+    }
     playUrl += '&p=' + pid
     fetchJsonTimed(playUrl, { cache: 'no-store' }, 20000)
       .then(
@@ -1534,12 +1921,21 @@
           st.current = data
           st.failStreak = 0
           endHandled = false // 新视频：允许结尾再次触发结束处理
+          // 宿主返回实际集号：直接贴第 3 集 ep 链接时，选集按钮要跟着高亮第 3 话，
+          // 不能还停在 st.pid=1。之后再按 pages 长度兜底越界。
+          // 预告/花絮（section）不属于正片集号：st.pid 置 0，选集不高亮、也不自动续播。
+          if (data.section === true) st.pid = 0
+          else if (data.pid !== undefined && isFinite(Number(data.pid)) && Number(data.pid) >= 1) {
+            st.pid = Math.floor(Number(data.pid))
+          }
           // 换视频后分P数可能变小：pid 越界则回落到第一P。
           if (Array.isArray(data.pages) && data.pages.length && st.pid > data.pages.length) st.pid = 1
           syncPages()
           // 开启弹幕时，换/载视频自动装载新 cid 的弹幕池。
           if (st.dm && data.cid) startDanmaku(data.cid)
           st.duration = num(data.duration, 0, 0, 1e9)
+          st.trial = data.trial === true
+          st.fullDuration = num(data.fullDuration, 0, 0, 1e9)
           st.srcRel = data.src
           st.srcAbs = ''
           st.srcFallback = false
@@ -1653,7 +2049,12 @@
           updateNow()
           syncButtons()
           syncQuality()
-          if (fallbackNote) {
+          var trialNote = trialText(data)
+          if (trialNote) {
+            // 会员集没有大会员时平台只给试看片段：**必须明确写「试看」**，不能静默当正片播。
+            setStatus(trialNote + ' · 已按试看片段播放', '')
+            playingPending = false
+          } else if (fallbackNote) {
             setStatus('高清不可用：' + fallbackNote + '，已用 720p 单文件播放', 'error')
             playingPending = false
           } else if (autoPlay) {
@@ -1665,6 +2066,14 @@
                 : '已恢复上次暂停的视频（点播放继续）',
               '',
             )
+          }
+          // 试看单文件：稍后在后台预取成 Blob。用户通常会看一会儿再拖进度，
+          // 届时已缓存好就是秒跳；后台预取不刷状态、不影响当前播放。
+          if (data.pgc === true && data.trial === true && data.hd !== true) {
+            global.setTimeout(function () {
+              if (!st.current || st.current.epId !== data.epId || st.busy) return
+              prefetchPgcBlob()
+            }, 1500)
           }
           persist()
         },
@@ -1740,8 +2149,18 @@
       if (st.current) st.current.duration = st.duration
       updateNow()
     }
-    setStatus('P' + want + (page && page.part ? ' · ' + page.part : '') + '…', '')
-    loadAndPlay(st.current.bvid || '', { pid: want, hd: st.hd === true })
+    setStatus(
+      st.current && st.current.pgc === true
+        ? (page && page.epLabel ? page.epLabel : '第' + want + '话') +
+            (page && page.longTitle ? ' · ' + page.longTitle : '') +
+            '…'
+        : 'P' + want + (page && page.part ? ' · ' + page.part : '') + '…',
+      '',
+    )
+    // 番剧的「集」就是独立 ep：必须用 ep<id> 重新解析，不能拿空 bvid 去请求。
+    // 番剧不传 hd：它匿名也能拿 DASH，传 hd:false 会强制退回单文件（切集后画质/seek 反而变差）。
+    var pageHd = st.current && st.current.pgc === true ? undefined : st.hd === true
+    loadAndPlay(page && page.epId ? 'ep' + page.epId : currentInput(), { pid: want, hd: pageHd })
     syncPages()
     persist()
     return true
@@ -1752,9 +2171,11 @@
     endHandled = true
     // 分P 优先：同一支视频还有下一P 就先播下一P，**不能直接跳到列表下一支**
     //（这正是「P1 播完直接播下一个视频」的根因——老逻辑一上来就 carousel/next()）。
+    // 预告/花絮（section）不属于正片序列：播完不自动跳下一话，只走循环/连播。
+    var isSection = !!(st.current && st.current.section === true)
     var pages = st.current && Array.isArray(st.current.pages) ? st.current.pages : []
     var pid = Math.max(1, Number(st.pid) || 1)
-    if (pages.length > 1 && pid < pages.length) {
+    if (!isSection && pages.length > 1 && pid < pages.length) {
       playPage(pid + 1)
       return
     }
@@ -1765,7 +2186,7 @@
     }
     if (st.loop === true) {
       // 多分P 走到最后一P：整支循环（回到 P1），而不是原地重播最后一P
-      if (pages.length > 1) {
+      if (!isSection && pages.length > 1) {
         playPage(1)
         return
       }
@@ -1893,7 +2314,8 @@
     if (endHandled) return
     // 「还有下一P」也算需要手动收尾：MSE 下不一定派发 ended，看门狗要认得这条路
     var wdPages = st.current && Array.isArray(st.current.pages) ? st.current.pages : []
-    var hasNextPage = wdPages.length > 1 && Math.max(1, Number(st.pid) || 1) < wdPages.length
+    var wdSection = !!(st.current && st.current.section === true)
+    var hasNextPage = !wdSection && wdPages.length > 1 && Math.max(1, Number(st.pid) || 1) < wdPages.length
     var manual =
       st.carousel === true ||
       hasNextPage ||
@@ -1944,7 +2366,7 @@
         else {
           loadQueue().then(function () {
             if (st.queue.length) playQueueIndex(0)
-            else setStatus('先输入 BV 或加载热门队列', 'error')
+            else setStatus('先输入视频/番剧链接或加载热门队列', 'error')
           })
         }
       }
@@ -2262,14 +2684,17 @@
     browserFallback()
   }
 
-  /** 在系统默认浏览器打开当前 B 站视频。 */
+  /** 在系统默认浏览器打开当前 B 站视频/番剧集。 */
   function openCurrentVideo() {
     var bvid = st.current && st.current.bvid ? st.current.bvid : ''
-    if (!bvid) {
+    var isPgc = !!(st.current && st.current.pgc === true && st.current.epId)
+    if (!bvid && !isPgc) {
       setStatus('还没有正在播放的视频', 'error')
       return
     }
-    var url = 'https://www.bilibili.com/video/' + encodeURIComponent(bvid)
+    var url = isPgc
+      ? 'https://www.bilibili.com/bangumi/play/ep' + encodeURIComponent(String(st.current.epId))
+      : 'https://www.bilibili.com/video/' + encodeURIComponent(bvid)
     // 桌面壳(Electron)用宿主打开系统浏览器；Web 模式用页面自身浏览器开新标签。
     if (!isElectronShell()) {
       try {
@@ -2290,7 +2715,8 @@
       setStatus('打不开浏览器，可手动访问：' + url, 'error')
     }
     if (ROUTES.open) {
-      fetchJson(ROUTES.open + '?bvid=' + encodeURIComponent(bvid), { cache: 'no-store' }).then(
+      var openUrl = ROUTES.open + (isPgc ? '?ep=' + encodeURIComponent(String(st.current.epId)) : '?bvid=' + encodeURIComponent(bvid))
+      fetchJson(openUrl, { cache: 'no-store' }).then(
         function (data) {
           if (data && data.ok === true) {
             setStatus('已在系统浏览器打开该视频', 'ok')
@@ -2538,6 +2964,13 @@
       // MSE 诊断（排障用：最近状态 + 回退原因）。
       hdDiag: st.hdDiag || null,
       bvid: st.current && st.current.bvid ? st.current.bvid : '',
+      // 番剧没有 bvid：续播必须按 epId 记（另一套键，不破坏 BV 续播）。
+      pgc: st.current && st.current.pgc === true,
+      epId: st.current && st.current.epId ? st.current.epId : 0,
+      seasonId: st.current && st.current.seasonId ? st.current.seasonId : 0,
+      epLabel: st.current && st.current.epLabel ? st.current.epLabel : '',
+      trial: st.trial === true,
+      fullDuration: st.fullDuration || 0,
       title: st.current && st.current.title ? st.current.title : '',
       playing: st.playing === true,
       time: Math.round(time * 10) / 10,
@@ -2637,7 +3070,11 @@
         if (s.launcher) applyLauncherPos(s.launcher)
         if (s.panelPos) applyPanelPos(s.panelPos)
         if (typeof s.tab === 'string' && panelSetTab) panelSetTab(s.tab)
-        if (s.bvid && inputEl) inputEl.value = s.bvid
+        // 续播输入：番剧按 epId（'ep<id>'），普通视频仍按 bvid。不要用 bvid 覆盖已恢复的
+        // 番剧输入框（番剧 bvid 为空，会把输入框清空）。
+        if (s.epId && Number(s.epId) > 0) {
+          if (inputEl) inputEl.value = 'ep' + s.epId
+        } else if (s.bvid && inputEl) inputEl.value = s.bvid
         syncControls()
         applyWallpaper()
         applyVeil()
@@ -2650,7 +3087,8 @@
         // 启动续播：只要记过视频就恢复它（含「暂停时退出」的情况）——上次在播就自动播，
         // 上次是暂停的就加载回原位但保持暂停，避免重启后视频丢失、点播放变成从列表重选。
         // 专注模式下不自动播、也不显示画面（loadAndPlay 会按 st.focusOff 处理）。
-        if (st.resume && s.bvid) {
+        if (st.resume && (s.bvid || s.epId)) {
+          var resumeInput = s.epId && Number(s.epId) > 0 ? 'ep' + s.epId : s.bvid
           st.pendingSeek = num(s.time, 0, 0, 1e9)
           var wasPlaying = s.playing === true && !st.focusOff
           // 启动续播必须等登录态就绪(st.authReady 由 refreshAuth 置位,auth 路由缺失/
@@ -2663,7 +3101,7 @@
               return
             }
             global.setTimeout(function () {
-              loadAndPlay(s.bvid, { autoPlay: wasPlaying })
+              loadAndPlay(resumeInput, { autoPlay: wasPlaying })
             }, 60)
           }
           resumeWhenAuthReady()
@@ -3223,6 +3661,8 @@
   function renderDownloadTask(t) {
     if (!t) return
     var tag = t.quality === 'audio' ? '音频' : t.height ? String(t.height) + 'P' : ''
+    // 番剧任务：状态行带上集名（用户一眼知道下的是第几话），试看片段由 t.note 标注。
+    var epTag = t.pgc === true && t.epTitle ? String(t.epTitle) + ' · ' : ''
     var status = String(t.status || '')
     if (status === 'done') {
       dlStageStatus = ''
@@ -3231,14 +3671,21 @@
       var multi = Array.isArray(t.paths) && t.paths.length > 1
       if (multi) {
         setDownloadLine(
-          '已保存 ' + (tag ? tag + ' ' : '') + '视频+音频两个文件: ' + fileNameOf(t.paths[0]) + ' / ' + fileNameOf(t.paths[1]) + (t.note ? '（' + t.note + '）' : ''),
+          epTag +
+            '已保存 ' +
+            (tag ? tag + ' ' : '') +
+            '视频+音频两个文件: ' +
+            fileNameOf(t.paths[0]) +
+            ' / ' +
+            fileNameOf(t.paths[1]) +
+            (t.note ? '（' + t.note + '）' : ''),
           'ok',
         )
         if (dlStatusEl !== null) dlStatusEl.setAttribute('title', '完整路径：\n' + t.paths.join('\n'))
       } else {
         setDownloadLine(
-          // 音频文件的文件名里已经有「-音频」了，这里别再补一个「（音频）」括号
-          '已保存: ' +
+          epTag +
+            '已保存: ' +
             fileNameOf(t.path) +
             (tag && t.quality !== 'audio' ? '（' + tag + '）' : '') +
             (size > 0 ? '（' + formatBytes(size) + '）' : '') +
@@ -3250,29 +3697,29 @@
     } else if (status === 'error') {
       dlStageStatus = ''
       dlStageAt = 0
-      setDownloadLine('下载失败: ' + (t.error || '未知原因'), 'error')
+      setDownloadLine(epTag + '下载失败: ' + (t.error || '未知原因'), 'error')
     } else if (status === 'cancelled') {
       dlStageStatus = ''
       dlStageAt = 0
-      setDownloadLine('已取消下载' + (t.error && t.error !== '已取消' ? '（' + t.error + '）' : '（半成品已清理）'), '')
+      setDownloadLine(epTag + '已取消下载' + (t.error && t.error !== '已取消' ? '（' + t.error + '）' : '（半成品已清理）'), '')
     } else if (status === 'queued') {
       var qs = stageSeconds('queued')
-      setDownloadLine('排队中…' + (tag ? '（' + tag + '）' : '') + (qs >= 3 ? ' 已等待 ' + qs + ' 秒' : ''), '')
+      setDownloadLine(epTag + '排队中…' + (tag ? '（' + tag + '）' : '') + (qs >= 3 ? ' 已等待 ' + qs + ' 秒' : ''), '')
     } else if (status === 'muxing') {
       // 合轨是本地 ffmpeg -c copy，通常 1~2 秒；超过几秒要看得出是在等它，而不是面板没刷新。
       var ms = stageSeconds('muxing')
-      setDownloadLine('合轨中（ffmpeg -c copy）…' + (tag ? ' ' + tag : '') + (ms >= 3 ? ' 已等待 ' + ms + ' 秒' : ''), '')
+      setDownloadLine(epTag + '合轨中（ffmpeg -c copy）…' + (tag ? ' ' + tag : '') + (ms >= 3 ? ' 已等待 ' + ms + ' 秒' : ''), '')
     } else if (status === 'extracting') {
       // 只下音频但视频没有独立音轨：整段 mp4 下完后用 ffmpeg 抽音轨
       var xs = stageSeconds('extracting')
-      setDownloadLine('提取音频中（ffmpeg）…' + (xs >= 3 ? ' 已等待 ' + xs + ' 秒' : ''), '')
+      setDownloadLine(epTag + '提取音频中（ffmpeg）…' + (xs >= 3 ? ' 已等待 ' + xs + ' 秒' : ''), '')
     } else {
       dlStageStatus = ''
       dlStageAt = 0
       // total 未知（还没拿到 content-length）时不显示假百分比，只显示已下载量与速度。
       var pct = downloadPct(t)
       var detail = downloadDetail(t)
-      setDownloadLine('下载中' + (tag ? '（' + tag + '）' : '') + (pct === '-' ? '' : ' ' + pct + '%') + ' · ' + detail, '')
+      setDownloadLine(epTag + '下载中' + (tag ? '（' + tag + '）' : '') + (pct === '-' ? '' : ' ' + pct + '%') + ' · ' + detail, '')
     }
   }
 
@@ -3369,8 +3816,9 @@
       cancelDownloadCurrent()
       return
     }
-    if (!st.current || !st.current.bvid) {
-      setDownloadLine('当前没有可下载的视频', 'error')
+    var isPgc = !!(st.current && st.current.pgc === true && st.current.epId)
+    if (!st.current || (!st.current.bvid && !isPgc)) {
+      setDownloadLine('当前没有可下载的视频/番剧集', 'error')
       return
     }
     if (dlBtn !== null) dlBtn.disabled = true
@@ -3397,21 +3845,30 @@
     // 勾了「每次询问」→ 不传 dir（走系统「另存为」；没桌面时由宿主自动存默认目录）；
     // 否则用记住的目录直接落盘，不弹任何窗口。
     var saveDir = st.downloadAsk === true ? '' : String(st.downloadDir || '').trim()
+    // PGC：状态行显示「第N话 · 小标题」，试看片段加「（试看）」，避免下完才发现只有几分钟。
+    var epTag = isPgc
+      ? (st.current.epLabel || '第' + (Number(st.current.epIndex) || st.pid) + '话') +
+        (st.current.longTitle ? ' · ' + st.current.longTitle : '') +
+        ' '
+      : ''
     var qTag = audioOnly ? '（.m4a 音频）' : quality.height ? '（' + quality.height + 'P）' : ''
+    if (isPgc && st.current.trial === true) qTag += '（试看片段）'
     var what = audioOnly ? '音频' : ''
-    if (saveDir) setDownloadLine('保存' + what + '到 ' + saveDir + '…' + qTag, '')
-    else if (!dlDialog) setDownloadLine(what + '正在保存到 ' + (dlDir || '默认下载目录') + '…' + qTag, '')
-    else setDownloadLine('请在弹出的窗口选择' + what + '保存位置…' + qTag, '')
+    if (saveDir) setDownloadLine(epTag + '保存' + what + '到 ' + saveDir + '…' + qTag, '')
+    else if (!dlDialog) setDownloadLine(epTag + what + '正在保存到 ' + (dlDir || '默认下载目录') + '…' + qTag, '')
+    else setDownloadLine(epTag + '请在弹出的窗口选择' + what + '保存位置…' + qTag, '')
+    var dlBody = {
+      pid: st.pid || 1,
+      quality: quality,
+      dir: saveDir,
+      mode: audioOnly ? 'audio' : 'video',
+    }
+    if (isPgc) dlBody.ep = st.current.epId
+    else dlBody.bvid = st.current.bvid
     fetchJson(ROUTES.download.create, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        bvid: st.current.bvid,
-        pid: st.pid || 1,
-        quality: quality,
-        dir: saveDir,
-        mode: audioOnly ? 'audio' : 'video',
-      }),
+      body: JSON.stringify(dlBody),
     }).then(
       function (data) {
         if (!data || data.ok !== true) {
@@ -3491,20 +3948,42 @@
 
   function updateNow() {
     if (titleEl !== null) {
-      titleEl.textContent = st.current ? st.current.title || '（无标题）' : '未播放'
+      if (!st.current) titleEl.textContent = '未播放'
+      else if (st.current.pgc === true) {
+        var pgcTitle = st.current.title || '番剧'
+        titleEl.textContent = st.current.epTitle ? pgcTitle + ' · ' + st.current.epTitle : pgcTitle
+      } else titleEl.textContent = st.current.title || '（无标题）'
     }
     if (metaEl !== null) {
       if (st.current) {
         var parts = []
-        if (st.current.owner) parts.push(st.current.owner)
-        if (st.current.duration) parts.push(formatTime(st.current.duration))
-        if (st.current.quality) parts.push(st.current.quality + 'P')
-        parts.push(st.current.bvid)
+        if (st.current.pgc === true) {
+          // 番剧没有 bvid：用「分组/第N话 + 时长（试看）+ 画质 + ep号」替代。
+          if (st.current.section === true) {
+            if (st.current.sectionTitle) parts.push(st.current.sectionTitle)
+            parts.push(st.current.epLabel || '预告')
+          } else {
+            parts.push(st.current.epLabel || '第' + (Number(st.current.epIndex) || st.pid) + '话')
+          }
+          var pgcDur = Number(st.current.duration) || 0
+          if (pgcDur > 0) parts.push(formatTime(pgcDur) + (st.current.trial === true ? '（试看）' : ''))
+          if (st.current.height) parts.push(String(st.current.height) + 'P')
+          else if (st.current.quality) parts.push(String(st.current.quality))
+          parts.push('ep' + st.current.epId)
+        } else {
+          if (st.current.owner) parts.push(st.current.owner)
+          if (st.current.duration) parts.push(formatTime(st.current.duration))
+          if (st.current.quality) parts.push(st.current.quality + 'P')
+          parts.push(st.current.bvid)
+        }
         metaEl.textContent = parts.join(' · ')
       } else {
-        metaEl.textContent = '输入 BV 号开始'
+        metaEl.textContent = '输入 BV 号 / 番剧链接开始'
       }
     }
+    // 详情/总长一变就同步进度条刻度：否则首帧元数据还没来时进度条停在 0/100，
+    // 试看片段的总长也要立刻显示成试看时长（不是整季/正片时长）。
+    updateProgressUi()
   }
 
   function syncButtons() {
@@ -3589,7 +4068,10 @@
     syncButtons()
     if (carouselBtn !== null) carouselBtn.setAttribute('aria-pressed', st.carousel ? 'true' : 'false')
     if (video !== null) video.loop = !st.carousel && st.loop === true
-    if (inputEl !== null && st.current && st.current.bvid) inputEl.value = st.current.bvid
+    if (inputEl !== null && st.current) {
+      if (st.current.pgc === true && st.current.epId) inputEl.value = 'ep' + st.current.epId
+      else if (st.current.bvid) inputEl.value = st.current.bvid
+    }
   }
 
   function renderList() {
@@ -3763,34 +4245,95 @@
     persist()
   }
 
-  /** 渲染分P选择器：只有多 P 视频才显示；单 P / 无分P时隐藏。 */
+  /** 渲染分P/选集选择器（正片）与番剧预告/花絮行；只有多 P / 多集才显示。 */
   function syncPages() {
     if (pageWrap === null) return
     var pages = st.current && Array.isArray(st.current.pages) && st.current.pages.length ? st.current.pages : []
+    var sections = st.current && Array.isArray(st.current.sections) ? st.current.sections : []
+    var isPgc = !!(st.current && st.current.pgc === true)
+    var curEpId = st.current ? Number(st.current.epId) || 0 : 0
     while (pageWrap.children && pageWrap.children.length) pageWrap.removeChild(pageWrap.children[0])
-    if (pages.length <= 1) {
-      pageWrap.setAttribute('hidden', '')
-      st.pages = []
-      return
+    while (sectionWrap !== null && sectionWrap.children && sectionWrap.children.length) {
+      sectionWrap.removeChild(sectionWrap.children[0])
     }
     st.pages = pages
-    pageWrap.removeAttribute('hidden')
-    var head = el('span', 'dsbili-rowhead-span', '分P')
-    pageWrap.appendChild(head)
-    for (var i = 0; i < pages.length; i += 1) {
-      ;(function (pageIdx) {
-        var p = pages[pageIdx]
-        var label = String(pageIdx + 1)
-        var btn = el('button', 'dsbili-btn dsbili-page-btn', label)
-        btn.setAttribute('data-page', String(pageIdx + 1))
-        btn.setAttribute('title', 'P' + (pageIdx + 1) + (p && p.part ? ' · ' + p.part : ''))
-        btn.setAttribute('data-on', st.pid === pageIdx + 1 ? '1' : '0')
-        btn.addEventListener('click', function () {
-          if (st.current === null) return
-          playPage(pageIdx + 1)
-        })
-        pageWrap.appendChild(btn)
-      })(i)
+
+    // 正片选集
+    if (pages.length <= 1) {
+      pageWrap.setAttribute('hidden', '')
+    } else {
+      pageWrap.removeAttribute('hidden')
+      var head = el('span', 'dsbili-rowhead-span', isPgc ? '选集' : '分P')
+      pageWrap.appendChild(head)
+      for (var i = 0; i < pages.length; i += 1) {
+        ;(function (pageIdx) {
+          var p = pages[pageIdx]
+          // 番剧：按钮文案按「第N话」，小标题放进 title 提示；普通视频维持 P1/P2。
+          var label = isPgc ? p && p.epLabel ? p.epLabel : '第' + (pageIdx + 1) + '话' : String(pageIdx + 1)
+          var btn = el('button', 'dsbili-btn dsbili-page-btn', label)
+          btn.setAttribute('data-page', String(pageIdx + 1))
+          if (isPgc && p && p.epId) btn.setAttribute('data-ep', String(p.epId))
+          // 会员/付费/限免用 CSS ::after 小标签标出来（不改变按钮 textContent，测试可断言）。
+          if (isPgc && p && p.badgeText) btn.setAttribute('data-badge', p.badgeText)
+          btn.setAttribute(
+            'title',
+            isPgc
+              ? (p && p.epLabel ? p.epLabel : '第' + (pageIdx + 1) + '话') +
+                  (p && p.longTitle ? ' · ' + p.longTitle : '') +
+                  (p && p.badgeText ? ' · ' + p.badgeText : '')
+              : 'P' + (pageIdx + 1) + (p && p.part ? ' · ' + p.part : ''),
+          )
+          var active = isPgc ? curEpId === Number(p && p.epId) : st.pid === pageIdx + 1
+          btn.setAttribute('data-on', active ? '1' : '0')
+          btn.addEventListener('click', function () {
+            if (st.current === null) return
+            playPage(pageIdx + 1)
+          })
+          pageWrap.appendChild(btn)
+        })(i)
+      }
+    }
+
+    // 预告 / 花絮 / PV / 声优节目（season.section）：单独一行，按分组标题 + 小按钮。
+    if (sectionWrap !== null) {
+      var hasSections = isPgc && sections.some((g) => g && Array.isArray(g.episodes) && g.episodes.length > 0)
+      if (!hasSections) {
+        sectionWrap.setAttribute('hidden', '')
+      } else {
+        sectionWrap.removeAttribute('hidden')
+        for (var gi = 0; gi < sections.length; gi += 1) {
+          var group = sections[gi]
+          if (!group || !Array.isArray(group.episodes) || !group.episodes.length) continue
+          // 平台分组标题有时只叫「其他」「花絮」，看不出是预告；补成人话，别让用户找不到。
+          var rawGroupTitle = group.title || '预告'
+          var groupTitle = /^(其他|花絮|PV|预告|预告片)$/.test(rawGroupTitle) ? '预告/花絮' : rawGroupTitle
+          var groupHead = el('span', 'dsbili-rowhead-span dsbili-section-head', groupTitle)
+          sectionWrap.appendChild(groupHead)
+          for (var si = 0; si < group.episodes.length; si += 1) {
+            ;(function (sec, headTitle) {
+              var secLabel = sec.epLabel || sec.title || '预告'
+              var btn = el('button', 'dsbili-btn dsbili-section-btn', secLabel)
+              btn.setAttribute('data-ep', String(sec.epId))
+              btn.setAttribute('data-section', '1')
+              if (sec.badgeText) btn.setAttribute('data-badge', sec.badgeText)
+              btn.setAttribute(
+                'title',
+                [headTitle, sec.longTitle || sec.epLabel, sec.duration > 0 ? formatTime(sec.duration) : '']
+                  .filter(Boolean)
+                  .join(' · '),
+              )
+              btn.setAttribute('data-on', curEpId === Number(sec.epId) ? '1' : '0')
+              btn.addEventListener('click', function () {
+                if (!st.current) return
+                if (Number(st.current.epId) === Number(sec.epId)) return
+                // 花絮/预告也是独立 ep：直接按 ep 解析；pid 只用于兜底正片。
+                loadAndPlay('ep' + sec.epId, { pid: 1 })
+              })
+              sectionWrap.appendChild(btn)
+            })(group.episodes[si], groupTitle)
+          }
+        }
+      }
     }
   }
 
@@ -4337,7 +4880,7 @@
     var inputRow = el('div', 'dsbili-inputrow')
     inputEl = el('input', 'dsbili-input')
     inputEl.type = 'text'
-    inputEl.placeholder = '输入 BV 号 / 粘贴链接'
+    inputEl.placeholder = '输入 BV 号 / 视频链接 / 番剧 ep、ss、md 链接'
     inputEl.addEventListener('keydown', function (ev) {
       if (ev && ev.key === 'Enter') loadAndPlay(inputEl.value, { pid: 1 })
     })
@@ -4362,7 +4905,7 @@
     var now = el('div', 'dsbili-now dsbili-now-top')
     nowLabelEl = el('div', 'dsbili-now-label', '未播放')
     titleEl = el('div', 'dsbili-now-title', '未播放')
-    metaEl = el('div', 'dsbili-now-meta', '输入 BV 号开始')
+    metaEl = el('div', 'dsbili-now-meta', '输入 BV 号 / 番剧链接开始')
     now.appendChild(nowLabelEl)
     now.appendChild(titleEl)
     now.appendChild(metaEl)
@@ -4376,6 +4919,11 @@
     pageWrap = el('div', 'dsbili-pages')
     pageWrap.setAttribute('hidden', '')
     topArea.appendChild(pageWrap)
+
+    // 预告/花絮/PV：独立一行（按 season.section 分组），不占正片集号、也不参与自动续播。
+    sectionWrap = el('div', 'dsbili-pages dsbili-sections')
+    sectionWrap.setAttribute('hidden', '')
+    topArea.appendChild(sectionWrap)
 
     // 进度条（可拖动 + 缓冲进度分层）。
     // 缓冲层画在滑轨底下（分段 span，一段 buffered 一个 span）：哪里没缓冲（空洞）一眼可见，
@@ -4428,7 +4976,10 @@
         // 单文件：直接改 currentTime 很便宜，浏览器自己处理连续变化。
         // 但 seekable 为空（匿名 720p 经 dsh-app 转发层，无 Range 语义）时赋值会被
         // 钳到 0 → 表现成「一拖就从头」；此时只更新文案不碰 currentTime。
-        if (seekableEnd() > 0) {
+        // 番剧单文件（试看/回退）即使 seekable 看起来有值，转发层也可能吞掉 seek 的
+        // Range 请求，导致拖动变成从头播：统一跳过，松手后走 Blob 缓存兜底。
+        var pgcSingleDragging = !!(st.current && st.current.pgc === true && !st.hdEffective)
+        if (!pgcSingleDragging && seekableEnd() > 0) {
           try {
             video.currentTime = target
           } catch (e) {
@@ -4466,13 +5017,18 @@
           dashPlayer.seek(target)
         } else if (video !== null) {
           // 不可 seek 的源（匿名 720p 单文件经转发层）不赋值：赋值会被钳回 0 重头播。
-          if (seekableEnd() > 0) {
+          // 番剧单文件（试看/回退）即使 seekable 有值也可能被转发层吞 Range，统一走
+          // 「按需整段缓存 Blob 再跳」，这是唯一稳定的拖动方式。
+          var pgcSingle = !!(st.current && st.current.pgc === true && !st.hdEffective)
+          if (pgcSingle) {
+            if (!seekViaBlob(target)) setStatus('试看片段暂时无法拖动，请稍后重试', 'error')
+          } else if (seekableEnd() > 0) {
             try {
               video.currentTime = target
             } catch (e) {
               /* ignore */
             }
-          } else {
+          } else if (!seekViaBlob(target)) {
             setStatus('这个播放源不支持拖动进度（登录后走 DASH 分轨即可）', 'error')
           }
         }
@@ -5169,6 +5725,7 @@
         stopFfmpegPoll()
         stopWarmSingleFile()
         stopDanmaku()
+        revokePgcBlob()
         if (endWatchTimer !== null) {
           try {
             global.clearInterval(endWatchTimer)

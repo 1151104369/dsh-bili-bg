@@ -788,6 +788,167 @@ try {
   /* ignored */
 }
 
+// ⑥ PGC（番剧）：免费集可播/可代理；会员集无大会员 → 必须识别成「试看」。
+// 依赖真实 B 站接口：任何网络/风控失败都只 SKIP，不让测试变红。
+{
+  // 下载路由的参数校验（不发网络）：ep 必须数字、缺 bvid/ep 要 400。
+  const dlBadEp = await (
+    await fetch(base + '/dsh-bili/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ep: 'not-a-number' }),
+    })
+  ).json()
+  ok('pgc download rejects non-numeric ep', dlBadEp.ok === false && typeof dlBadEp.error === 'string', dlBadEp)
+  const dlNoTarget = await (
+    await fetch(base + '/dsh-bili/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'audio' }),
+    })
+  ).json()
+  ok('pgc download needs bvid or ep', dlNoTarget.ok === false && typeof dlNoTarget.error === 'string', dlNoTarget)
+  // media 缺 cid：必须在解析上游前拒绝（ep 单集也需要 cid）
+  const mediaNoCid = await fetch(base + '/dsh-bili/media?ep=267851')
+  ok('pgc media requires cid', mediaNoCid.status === 400, mediaNoCid.status)
+  try {
+    await mediaNoCid.body?.cancel?.()
+  } catch {
+    /* ignore */
+  }
+
+  const FREE_EP = 267851 // 鬼灭之刃 S1 E1（免费）
+  const FREE_CID = 125463156
+  const VIP_EP = 267852 // S1 E2（会员集，无大会员只给试看片段）
+  const free = await (await fetch(base + `/dsh-bili/play?ep=${FREE_EP}&hd=1&qn=80`)).json()
+  if (free.ok === true && free.pgc === true) {
+    ok(
+      'pgc free episode plays with dash tracks',
+      free.hd === true && Array.isArray(free.videoTracks) && free.videoTracks.length > 0 && Array.isArray(free.audioTracks) && free.audioTracks.length > 0,
+      { ep: free.epId, hd: free.hd, v: free.videoTracks?.length, a: free.audioTracks?.length },
+    )
+    ok(
+      'pgc free episode media urls carry ep (not bvid)',
+      String(free.src).includes(`ep=${FREE_EP}`) &&
+        free.videoTracks.every((t) => String(t.media).includes(`ep=${FREE_EP}`) && String(t.media).includes(`cid=${FREE_CID}`)),
+      { src: free.src, first: free.videoTracks[0] && free.videoTracks[0].media },
+    )
+    ok(
+      'pgc page metadata maps episodes (第N话 + 秒级时长)',
+      Array.isArray(free.pages) &&
+        free.pages.length > 1 &&
+        free.pages[0].epId === FREE_EP &&
+        free.pages[0].duration > 1000 &&
+        /第\d+话/.test(free.pages[0].epLabel || ''),
+      free.pages && free.pages[0],
+    )
+    ok(
+      'pgc episode list marks membership badges',
+      Array.isArray(free.pages) && free.pages.some((p) => p.badgeText === '会员'),
+      free.pages && free.pages.filter((p) => p.badgeText).slice(0, 3).map((p) => [p.epLabel, p.badgeText]),
+    )
+    ok(
+      'pgc season exposes trailer/section groups',
+      Array.isArray(free.sections) &&
+        free.sections.length > 0 &&
+        free.sections.some((g) => Array.isArray(g.episodes) && g.episodes.length > 0 && g.episodes[0].section === true),
+      free.sections && free.sections.map((g) => [g.title, g.episodes.length]),
+    )
+    const pgcMedia = await fetch(base + `/dsh-bili/media?ep=${FREE_EP}&cid=${FREE_CID}&kind=video&idx=0&qn=80`, {
+      headers: { Range: 'bytes=0-2047' },
+    })
+    ok('pgc dash media returns 206', pgcMedia.status === 206 && !!pgcMedia.headers.get('content-range'), {
+      status: pgcMedia.status,
+      range: pgcMedia.headers.get('content-range'),
+    })
+    try {
+      await pgcMedia.body?.cancel?.()
+    } catch {
+      /* ignore */
+    }
+    // dsh-app 转发层可能丢 Range 头：客户端把范围塞进 `_br` 查询参数，宿主必须认。
+    const brMedia = await fetch(
+      base + `/dsh-bili/media?ep=${FREE_EP}&cid=${FREE_CID}&kind=video&idx=0&qn=80&_br=0-1023`,
+    )
+    ok(
+      'pgc media honours _br query range without Range header',
+      brMedia.status === 206 && String(brMedia.headers.get('content-range') || '').startsWith('bytes 0-1023/'),
+      { status: brMedia.status, range: brMedia.headers.get('content-range') },
+    )
+    try {
+      await brMedia.body?.cancel?.()
+    } catch {
+      /* ignore */
+    }
+  } else {
+    console.log('SKIP pgc free episode e2e（网络/风控/地区限制）:', free.error || JSON.stringify(free).slice(0, 160))
+  }
+
+  // 回归：先经 media 代理一段「不带集元数据」的单文件流，再 /play 同一集；缓存键必须
+  // 区分「纯代理」与「带元数据的试看判定」，否则试看标记会被静默丢掉（当成正片）。
+  const vipMedia = await fetch(base + `/dsh-bili/media?ep=${VIP_EP}&cid=126679498`, {
+    headers: { Range: 'bytes=0-1023' },
+  })
+  ok('pgc trial single-file media returns 206', vipMedia.status === 206 && !!vipMedia.headers.get('content-range'), {
+    status: vipMedia.status,
+    range: vipMedia.headers.get('content-range'),
+  })
+  try {
+    await vipMedia.body?.cancel?.()
+  } catch {
+    /* ignore */
+  }
+  const trial = await (await fetch(base + `/dsh-bili/play?ep=${VIP_EP}&hd=1&qn=80`)).json()
+  if (trial.ok === true && trial.pgc === true) {
+    ok(
+      'pgc member episode without vip is marked trial',
+      trial.trial === true && trial.hd === false && trial.trialSeconds > 0,
+      { trial: trial.trial, ts: trial.trialSeconds, full: trial.fullDuration, hd: trial.hd },
+    )
+    ok(
+      'pgc trial stream is much shorter than the episode',
+      trial.fullDuration > trial.trialSeconds && trial.duration === trial.trialSeconds,
+      { duration: trial.duration, ts: trial.trialSeconds, full: trial.fullDuration },
+    )
+    ok(
+      'pgc trial single-file src carries ep',
+      String(trial.src).includes(`ep=${VIP_EP}`) && String(trial.src).includes(`cid=${trial.cid}`),
+      trial.src,
+    )
+  } else {
+    console.log('SKIP pgc member trial e2e（网络/风控）:', trial.error || JSON.stringify(trial).slice(0, 160))
+  }
+
+  // ss + p=2：整季入口按分集序号选第 2 集（会员集 → 试看）。
+  const ss = await (await fetch(base + '/dsh-bili/play?ss=26801&p=2&hd=1&qn=80')).json()
+  if (ss.ok === true && ss.pgc === true) {
+    ok(
+      'pgc ss entry with p=2 selects the 2nd episode',
+      ss.epId === VIP_EP && ss.pid === 2 && ss.epIndex === 2,
+      { ep: ss.epId, pid: ss.pid, epIndex: ss.epIndex },
+    )
+  } else {
+    console.log('SKIP pgc ss entry e2e（网络/风控）:', ss.error || JSON.stringify(ss).slice(0, 160))
+  }
+
+  // 预告（season.section）里的 ep 也能直接播：section=true / sectionTitle 有值 / pid=0。
+  const SECTION_EP = 265685 // 鬼灭 S1「预告其他」里的 PV
+  const secPlay = await (await fetch(base + `/dsh-bili/play?ep=${SECTION_EP}&hd=1&qn=80`)).json()
+  if (secPlay.ok === true && secPlay.pgc === true) {
+    ok(
+      'pgc section episode plays and is marked as section',
+      secPlay.epId === SECTION_EP &&
+        secPlay.section === true &&
+        typeof secPlay.sectionTitle === 'string' &&
+        secPlay.sectionTitle.length > 0 &&
+        secPlay.pid === 0,
+      { ep: secPlay.epId, section: secPlay.section, title: secPlay.sectionTitle, pid: secPlay.pid, dur: secPlay.duration },
+    )
+  } else {
+    console.log('SKIP pgc section episode e2e（网络/风控）:', secPlay.error || JSON.stringify(secPlay).slice(0, 160))
+  }
+}
+
 console.log(`\n${pass} checks passed`)
 server.close()
 try {

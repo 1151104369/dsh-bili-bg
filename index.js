@@ -23,8 +23,12 @@ import {
   fetchQueue,
   openMediaStream,
   openDashMedia,
+  openPgcMedia,
+  openPgcSingle,
+  parseBiliInput,
   resolveBvid,
   resolveBvidHd,
+  resolvePgcHd,
   friendlyError,
 } from './lib/bili.js'
 import {
@@ -53,7 +57,7 @@ export const name = 'dsh-bili-bg'
 export const inject = []
 
 /** 与 package.json 的 version 保持一致。 */
-export const VERSION = '0.13.1'
+export const VERSION = '0.14.0'
 
 const CONFIG_ROUTE = `${ROUTE_PREFIX}/config.json`
 const PLAY_ROUTE = `${ROUTE_PREFIX}/play`
@@ -306,8 +310,21 @@ export function apply(ctx) {
           handler: (req, res) => {
             const url = parseUrl(req)
             const input = url.searchParams.get('bvid') || url.searchParams.get('aid') || ''
-            if (!input) {
-              sendJson(res, 400, { ok: false, error: '需要 bvid 或 aid 参数' })
+            // PGC：ep=单集 / ss=整季 / md=季（bangumi/media/md…）。老客户端把整条番剧链接
+            // 当 bvid 传进来时，这里也会用 parseBiliInput 兜住，避免只能播 BV。
+            const epParam = (url.searchParams.get('ep') || '').trim()
+            const ssParam = (url.searchParams.get('ss') || '').trim()
+            const mdParam = (url.searchParams.get('md') || '').trim()
+            let pgcRef = null
+            if (/^\d+$/.test(epParam)) pgcRef = { kind: 'ep', type: 'ep', id: epParam }
+            else if (/^\d+$/.test(ssParam)) pgcRef = { kind: 'season', type: 'ss', id: ssParam }
+            else if (/^\d+$/.test(mdParam)) pgcRef = { kind: 'season', type: 'md', id: mdParam }
+            else if (input) {
+              const parsed = parseBiliInput(input)
+              if (parsed.kind !== 'video') pgcRef = parsed
+            }
+            if (!input && !pgcRef) {
+              sendJson(res, 400, { ok: false, error: '需要 bvid / aid，或 ep / ss / md 参数' })
               return
             }
             // 附带一个"直连本机 HTTP"的 mediaBase：页面经过 dsh-app:// 的转发层会丢掉
@@ -324,13 +341,18 @@ export function apply(ctx) {
                 return ''
               }
             })()
-            const hd = url.searchParams.get('hd') === '1'
+            const hdParam = url.searchParams.get('hd')
+            const hd = hdParam === '1'
             const qn = parseInt(url.searchParams.get('qn') || '0', 10)
             const pid = parseInt(url.searchParams.get('p') || '0', 10)
-            const cookie = hd ? buildCookieHeader(homeDir) : ''
-            const task = hd
-              ? resolveBvidHd(input, cookie, qn || undefined, pid || undefined)
-              : resolveBvid(input, pid || undefined)
+            // PGC 的季/集接口和 playurl 都要登录态（会员完整播放靠它）；hd=0 表示前端
+            // 明确要单文件（MSE 回退/720p），此时仍带 Cookie（试看判定不需要，但一致更稳）。
+            const cookie = hd || pgcRef ? buildCookieHeader(homeDir) : ''
+            const task = pgcRef
+              ? resolvePgcHd(pgcRef, cookie, qn || undefined, pid || undefined, { forceSingle: hdParam === '0' })
+              : hd
+                ? resolveBvidHd(input, cookie, qn || undefined, pid || undefined)
+                : resolveBvid(input, pid || undefined)
             task
               .then((result) => {
                 // 直连本机 HTTP 时，把 mediaBase 挂到结果上（单文件 src 与 DASH 各轨的 media 都是相对路径）。
@@ -405,22 +427,43 @@ export function apply(ctx) {
               return
             }
             const url = parseUrl(req)
+            // PGC 媒体：ep=<epId>&cid=&kind=video|audio&idx=&qn=；单文件/试看则不带 kind。
+            const ep = (url.searchParams.get('ep') || '').trim()
             const bvid = url.searchParams.get('bvid') || ''
             const cid = url.searchParams.get('cid') || ''
-            if (!bvid || !cid) {
+            if (ep) {
+              if (!/^\d+$/.test(ep) || !cid) {
+                res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+                res.end('media: need ep and cid')
+                return
+              }
+            } else if (!bvid || !cid) {
               res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
               res.end('media: need bvid and cid')
               return
             }
-            const range = typeof req.headers.range === 'string' ? req.headers.range : undefined
+            // dsh-app 转发层可能丢掉请求的 Range 头：客户端额外把范围放进 `_br` 查询参数，
+            // 两者都认，保证 MSE 的 init/分片请求仍能拿到 206（否则整条 m4s 被代理缓冲，
+            // 20s 内等不到首字节 → 高清初始化超时 → 回退不可 seek 的单文件）。
+            const br = (url.searchParams.get('_br') || '').trim()
+            const range =
+              typeof req.headers.range === 'string'
+                ? req.headers.range
+                : /^\d*-\d*$/.test(br)
+                  ? `bytes=${br}`
+                  : undefined
             const kind = url.searchParams.get('kind') || ''
             const idx = url.searchParams.get('idx')
             const qn = parseInt(url.searchParams.get('qn') || '0', 10)
             // DASH 分轨的播放地址已带登录态签名，但解析分轨需 cookie 才能拿到该清晰度，
             // 所以这里仍带 cookie 重解析一次（有 90s 缓存兜底）；CDN 本身靠 Referer。
-            const cookie = kind ? buildCookieHeader(homeDir) : ''
-            const task =
-              kind && idx !== null
+            // PGC 单文件（会员试看）也要 cookie：平台按登录态决定给不给试看片段。
+            const cookie = kind || ep ? buildCookieHeader(homeDir) : ''
+            const task = ep
+              ? kind && idx !== null
+                ? openPgcMedia(ep, cid, kind, idx, range, cookie, qn || undefined)
+                : openPgcSingle(ep, cid, range, cookie, qn || undefined)
+              : kind && idx !== null
                 ? openDashMedia(bvid, cid, kind, idx, range, cookie, qn || undefined)
                 : openMediaStream(bvid, cid, range)
             task
@@ -521,8 +564,22 @@ export function apply(ctx) {
                     sendJson(res, 400, { ok: false, error: `无效的 JSON：${describe(error)}` })
                     return
                   }
-                  if (!body || typeof body !== 'object' || typeof body.bvid !== 'string' || !body.bvid.trim()) {
-                    sendJson(res, 400, { ok: false, error: '需要 bvid 字段（当前播放视频的 BV 号）' })
+                  if (!body || typeof body !== 'object') {
+                    sendJson(res, 400, { ok: false, error: '需要 JSON body（bvid 或 ep 字段）' })
+                    return
+                  }
+                  const bvidRaw = typeof body.bvid === 'string' ? body.bvid.trim() : ''
+                  // PGC：body.ep 是当前集的 ep_id；宿主内部用 'ep<id>' 走统一输入解析。
+                  const epRaw =
+                    body.ep !== undefined && body.ep !== null && String(body.ep).trim() !== ''
+                      ? String(body.ep).trim()
+                      : ''
+                  if (epRaw && !/^\d+$/.test(epRaw)) {
+                    sendJson(res, 400, { ok: false, error: 'ep 字段必须是数字 ep_id' })
+                    return
+                  }
+                  if (!bvidRaw && !epRaw) {
+                    sendJson(res, 400, { ok: false, error: '需要 bvid 或 ep 字段（当前播放视频/番剧集）' })
                     return
                   }
                   // 保存位置：body 带了显式 dir+filename（如测试/自动化）就直接用；
@@ -555,7 +612,7 @@ export function apply(ctx) {
                         }
                       : undefined
                   downloader
-                    .startDownload(body.bvid.trim(), {
+                    .startDownload(epRaw ? `ep${epRaw}` : bvidRaw, {
                       pid: Number(body.pid) || undefined,
                       quality,
                       // 只下音频（m4a）：宿主直接取 DASH 音频轨，拿不到就用 ffmpeg 从整段 mp4 抽
@@ -737,10 +794,22 @@ export function apply(ctx) {
           path: OPEN_ROUTE,
           handler: (req, res) => {
             const url = parseUrl(req)
+            const ep = String(url.searchParams.get('ep') || '').trim()
+            // PGC 集：只接受纯数字 ep_id，拼 bangumi/play/ep…。
+            if (ep) {
+              if (!/^\d{1,12}$/.test(ep)) {
+                sendJson(res, 400, { ok: false, error: '需要合法的 ep_id' })
+                return
+              }
+              const target = `https://www.bilibili.com/bangumi/play/ep${ep}`
+              const opened = openExternal(target)
+              sendJson(res, opened ? 200 : 500, opened ? { ok: true, url: target } : { ok: false, error: '无法调起浏览器', url: target })
+              return
+            }
             const bvid = String(url.searchParams.get('bvid') || '').trim()
             // 严格校验 BV 号，杜绝把任意字符串拼进命令/URL。
             if (!/^BV[0-9A-Za-z]{10}$/.test(bvid)) {
-              sendJson(res, 400, { ok: false, error: '需要合法的 bvid' })
+              sendJson(res, 400, { ok: false, error: '需要合法的 bvid 或 ep' })
               return
             }
             const target = `https://www.bilibili.com/video/${bvid}`
