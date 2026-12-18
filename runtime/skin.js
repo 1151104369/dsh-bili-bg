@@ -35,6 +35,8 @@
   }
   // 列表页「番剧」来源（正在追 / 最近更新 / 索引）
   ROUTES.pgc = str(cfg.pgc)
+  // 把观看进度上报到 B 站账号（心跳）；旧宿主没有这个路由 → 静默跳过
+  ROUTES.report = str(cfg.report)
   ROUTES.auth =
     isObj(cfg.auth) && (str(cfg.auth.create) || str(cfg.auth.status))
       ? {
@@ -85,11 +87,26 @@
   function clamp01(v) {
     return v < 0 ? 0 : v > 1 ? 1 : v
   }
+  /** 整数夹到 [lo, hi]；非数字返回 lo。 */
+  function clampNum(v, lo, hi) {
+    var n = Number(v)
+    if (!isFinite(n)) return lo
+    n = Math.round(n)
+    return n < lo ? lo : n > hi ? hi : n
+  }
   function el(tag, className, text) {
     var node = doc.createElement(tag)
     if (className) node.className = className
     if (text !== undefined) node.textContent = text
     return node
+  }
+  /** 设置项旁的「?」小图标：鼠标悬停显示 title 里的详细说明。 */
+  function helpDot(tip) {
+    var s = el('span', 'dsbili-help', '?')
+    s.setAttribute('title', tip)
+    s.setAttribute('aria-label', tip)
+    s.setAttribute('role', 'img')
+    return s
   }
   function formatTime(sec) {
     var s = Math.max(0, Math.floor(Number(sec) || 0))
@@ -186,6 +203,21 @@
     rate: 1,
     expanded: false,
     clear: false,
+    // 清屏前保存的界面不透明度/蒙版浓度（清屏时临时置 0，取消清屏后还原；不持久化）
+    clearSaved: null,
+    // 自动跳过片头片尾（总开关）+ 两个可选的附加项：开头广告/前情、片尾后的预告/推荐
+    skipIntro: false,
+    skipAd: true,
+    skipRec: true,
+    // 「片头秒数 / 片尾秒数」前面的勾选框：勾上 = 用自定义时长覆盖官方标记
+    customIntro: false,
+    customOutro: false,
+    skipIntroSec: 90,
+    skipOutroSec: 90,
+    // 本次加载要恢复到的位置（用来判断「续播已经跳到片头之后」→ 不要再跳片头）
+    resumeTarget: null,
+    // 最近一次「上报观看进度到账号」的结果（仅内存，用来排障/提示）
+    report: null,
     progressDragging: false,
     seekTarget: null,
     pendingSeek: null,
@@ -196,6 +228,12 @@
     srcFallback: false,
     launcher: null,
     panelPos: null,
+    // 面板宽高（可拖右下角缩放，重启恢复）；空/0 表示用默认。
+    panelSize: null,
+    // 播放页「选集」折叠区（默认收起，点摘要展开）。
+    episodeOpen: false,
+    // 左侧导航是否收起（收起后只显示图标；默认展开）。
+    navCollapsed: false,
     // 面板标签页：play | queue | account | download | settings
     tab: 'play',
     // 下载保存目录（面板里自己设的，持久化）。空 = 用宿主的默认目录。
@@ -224,6 +262,8 @@
     // MSE 诊断：最近一次状态/回退原因（落盘到 state，排障用）。
     hdDiag: null,
     hdQuality: 80, // 请求 qn.cn（1080P ~ 116）
+    // 用户选过的清晰度 qn（0=未选，用每支视频的默认档）；跨重启、换视频记住。
+    preferredQn: 0,
     dashVideoIndex: 0,
     dashAudioIndex: 0,
     // 当前视频去重后的清晰度列表（每个高度一条，已优选编码）。
@@ -231,6 +271,10 @@
     // 当前分P（1-based）与该视频的分P列表（无分P时 pages=[]）。
     pid: 1,
     pages: [],
+    // 选集网格分页（每页 50 集）；NULL/越界时按当前集号自动落页。
+    episodePage: 1,
+    // 选集顶部的横向菜单：main / sec:<index> / collection
+    episodeTab: 'main',
     // 番剧试看：trial=平台只给了试看片段（UI 必须明确标注），fullDuration=正片总长（秒）。
     trial: false,
     fullDuration: 0,
@@ -261,9 +305,46 @@
   var dmIndex = 0
   var dmActive = []
   var dmRaf = null
-  var dmLaneSeed = 0
   var dmLastTime = 0
   var dmLastFrame = 0
+  // 弹幕文字预渲染缓存（text+size+color → 离屏小位图）：每帧只 drawImage，不再逐条 strokeText/fillText
+  var dmSprites = new Map()
+  // DOM 弹幕层（对齐官方做法）：每条弹幕一个 span，只用 transform 动画（WAAPI），
+  // 动画由合成器线程按显示刷新推进，不依赖 JS 每帧重算位置。canvas 仅作无 WAAPI 时的兜底。
+  var dmLayer = null
+  var dmDomMode = false
+  var dmDomPaused = false
+  var dmDomSyncAt = 0
+  var dmResync = false
+  var dmW = 0
+  var dmH = 0
+  // 弹幕平滑时钟：video.currentTime 在部分内核/硬件解码下是台阶式更新的（每帧跳几十~几百毫秒），
+  // 直接拿它算弹幕 x 就会「一顿一顿、每步跨得大」。这里用 rAF 的真实耗时推进一个本地时钟，
+  // 再轻轻向 currentTime 靠拢；只有大跳（seek/卡顿恢复）才直接重新对齐。
+  var dmClockT = 0
+  var dmClockAt = 0
+  var dmClockRate = 1
+  var dmClockReady = false
+  // requestVideoFrameCallback 逐帧时钟：每次视频帧真正呈现时给出 mediaTime（不受 currentTime 台阶影响）
+  var dmRvfcId = 0
+  var dmRvfcHas = false
+  var dmRvfcTotal = 0
+  var dmRvfcT = 0
+  var dmRvfcP = 0
+  // 弹幕层实测 rAF 帧率（写进 hdDiag.dm 排障用）
+  var dmFps = 0
+  var dmFpsFrames = 0
+  var dmFpsAt = 0
+  // 每帧弹幕时钟推进量（ms，平均）——平滑的话应≈帧间隔；跳变会体现在这条均值/最大值
+  var dmStepAcc = 0
+  var dmStepN = 0
+  var dmStepMs = 0
+  var dmStepPrev = -1
+  var fpsEl = null
+  var fpsTimer = null
+  var fpsLast = null
+  // 播放卡顿事件计数（排障用）：waiting / stalled / seeking / seeked … 及最近 24 条事件
+  var ioStats = { waiting: 0, stalled: 0, seeking: 0, seeked: 0, ended: 0, error: 0, playing: 0, emptied: 0, last: [] }
   var panel = null
   var launch = null
   var titleEl = null
@@ -275,6 +356,7 @@
   var playBtn = null
   var prevBtn = null
   var nextBtn = null
+  var miniNextBtn = null
   var muteBtn = null
   var volRange = null
   var carouselBtn = null
@@ -305,6 +387,7 @@
   var srcRanking = null
   var srcDanceUp = null
   var srcDanceUpSort = null
+  var srcDanceUpSortWrap = null
   var fitBtn = null
   var bgBtn = null
   var miniPlayBtn = null
@@ -312,15 +395,43 @@
   var settingsClearBtn = null
   var miniFocusBtn = null
   var rateVal = null
+  var rateRange = null
   var rateButtons = []
+  var skipToggle = null
+  var skipAdToggle = null
+  var skipRecToggle = null
+  var skipCustomIntroToggle = null
+  var skipCustomOutroToggle = null
+  var skipIntroInput = null
+  var skipOutroInput = null
   var progressRange = null
   var progressPlayed = null // 已播放填充层(0→当前进度;背后的缓存数据已被配额回收,纯视觉)
   var progressBuffered = null // 进度条里的「缓冲进度」分层（分段渲染 buffered 区间，空洞一眼可见）
+  var progressSkipMarks = null // 进度条上的「跳过片头/片尾」标记（官方 op.end / ed.start）
   var progressThumb = null // 自绘滑块圆点（原生 thumb 在部分内核里垂直锚定不可控，自绘保对齐）
   var progressTime = null
   var pageWrap = null
   // 番剧的预告/花絮/PV（season.section）单独一行，不混进正片「第N话」选集。
   var sectionWrap = null
+  // 播放页「选集」折叠容器 + 摘要（替代原来常驻顶部的选集区）
+  var episodeBox = null
+  var episodeSummaryEl = null
+  var episodePagerEl = null
+  var EPISODE_PAGE_SIZE = 50
+  // UP 主合集/播放列表（view.ugc_season）
+  var collectionWrap = null
+  // 固定底部 Mini Player（非播放页显示当前媒体与快捷播放/暂停）
+  var miniPlayerEl = null
+  var miniTitleEl = null
+  var miniTimeEl = null
+  var miniToggleBtn = null
+  // 面板右下角缩放手柄
+  var resizeHandle = null
+  var navEl = null
+  var navToggleEl = null
+  var resizeRaf = 0
+  var pendingResize = null
+  var resizeFrameStats = null
   var lastPlaybackPersist = 0
   var accountEl = null
   var qrOverlay = null
@@ -541,9 +652,16 @@
     } catch (e) {
       dmCtx = null
     }
+    // DOM 弹幕层：和 canvas 同位置、同层级（video 之上、蒙版之下）。支持 WAAPI 就用它当主渲染器。
+    dmLayer = el('div', 'dsbili-dmlayer')
+    dmLayer.id = 'dsbili-dmlayer'
+    dmLayer.setAttribute('aria-hidden', 'true')
+    dmDomMode = typeof dmLayer.animate === 'function'
+    if (dmDomMode) dmCanvas.style.display = 'none'
 
     layer.appendChild(video)
     layer.appendChild(dmCanvas)
+    layer.appendChild(dmLayer)
     layer.appendChild(veilEl)
     // append 到 body 末尾：同层负 z-index 中"后到者在上"，所以盖住装饰性循环背景。
     doc.body.appendChild(layer)
@@ -602,6 +720,24 @@
     video.addEventListener('timeupdate', onTimeUpdate)
     video.addEventListener('pause', function () {
       persist()
+      // 暂停时立刻把当前进度同步到账号（不等下一次 12s 心跳）
+      reportProgress(true)
+    })
+    // 卡顿排障：记录元素层面的缓冲/seek 事件（写进 hdDiag.io）
+    ;['waiting', 'stalled', 'seeking', 'seeked', 'ended', 'error', 'playing', 'emptied', 'loadeddata'].forEach(function (type) {
+      video.addEventListener(type, function () {
+        ioStats[type] = (ioStats[type] || 0) + 1
+        // 任何 seek（拖动、跳片头片尾、续播）都让 DOM 弹幕按新时间重排
+        if (type === 'seeking') dmResync = true
+        var rec = { e: type, at: Date.now() }
+        try {
+          rec.t = Math.round((video.currentTime || 0) * 10) / 10
+        } catch (e) {
+          /* ignore */
+        }
+        if (ioStats.last.length >= 24) ioStats.last.shift()
+        ioStats.last.push(rec)
+      })
     })
     return layer
   }
@@ -610,6 +746,7 @@
   function applyPendingSeek() {
     if (st.pendingSeek === null || video === null) return
     var target = st.pendingSeek
+    st.resumeTarget = Number(target) > 2 ? Number(target) : null
     // MSE 模式：交给播放器按两轨对称 seek（未就绪时它自己排队）。
     if (st.hdEffective && dashPlayer !== null) {
       st.pendingSeek = null
@@ -648,6 +785,344 @@
     if (now - lastPlaybackPersist > 5000) {
       lastPlaybackPersist = now
       persist()
+    }
+  }
+
+  // ── 自动跳过片头 / 片尾（设置里开关）──
+  var skipCtx = null
+  /** 改了开关或秒数 → 清掉「这个媒体已跳过」的状态。 */
+  function resetSkipFlags() {
+    skipCtx = null
+  }
+  /** 视频（MSE 下连同音频）缓冲是否覆盖某个时刻（两端各留一点余量）。 */
+  function videoBufferCovers(sec) {
+    if (video === null) return false
+    // MSE：用 dash 播放器自己的两轨区间判断（比 video.buffered 更可信：
+    // 有的内核 video.buffered 是两轨并集，视频轨还没数据时它也会显示有缓冲）
+    if (dashPlayer !== null && st.hdEffective === true) {
+      try {
+        var dg = dashPlayer.diag()
+        var vr = dg && dg.video && dg.video.ranges
+        var ar = dg && dg.audio && dg.audio.ranges
+        var okV = false
+        if (Array.isArray(vr)) {
+          for (var j = 0; j < vr.length; j += 1) {
+            if (sec >= vr[j][0] - 0.3 && sec <= vr[j][1] - 0.6) okV = true
+          }
+        }
+        if (okV) {
+          var okA = !(Array.isArray(ar) && ar.length)
+          if (!okA) {
+            for (var k = 0; k < ar.length; k += 1) {
+              if (sec >= ar[k][0] - 0.3 && sec <= ar[k][1] - 0.6) okA = true
+            }
+          }
+          return okA
+        }
+        return false
+      } catch (e0) {
+        /* fall through to video.buffered */
+      }
+    }
+    try {
+      var b = video.buffered
+      if (!b) return false
+      for (var i = 0; i < b.length; i += 1) {
+        if (sec >= b.start(i) - 0.3 && sec <= b.end(i) - 0.6) return true
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    return false
+  }
+  /** 是否已经有任何已缓冲数据（用来判断「播放器已经真的在拉流」，而不是只有 init 段）。 */
+  function videoHasData() {
+    if (video === null) return false
+    try {
+      var b = video.buffered
+      if (b && b.length > 0) return true
+    } catch (e) {
+      /* ignore */
+    }
+    if (dashPlayer !== null) {
+      try {
+        var dg = dashPlayer.diag()
+        var vr = dg && dg.video && dg.video.ranges
+        if (Array.isArray(vr) && vr.length > 0) return true
+      } catch (e2) {
+        /* ignore */
+      }
+    }
+    return false
+  }
+  /** 把播放位置直接跳到目标秒（MSE 走 dash 播放器，否则改 video.currentTime）。 */
+  function seekPlaybackTo(sec) {
+    var target = Math.max(0, Number(sec) || 0)
+    if (dashPlayer !== null) dashPlayer.seek(target)
+    else if (video !== null) {
+      try {
+        video.currentTime = target
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
+
+  // 画面卡住（同一位置、没有当前帧）自愈：轻微前进一点，让 MSE 重新取帧
+  var lastFrameT = -1
+  var lastFrameAt = 0
+  var stuckNudgeAt = 0
+  function recoverStuckFrame(t) {
+    if (video === null) return
+    var now = Date.now()
+    if (st.busy === true || st.progressDragging === true) {
+      lastFrameT = t
+      lastFrameAt = now
+      return
+    }
+    // 播放器正在 seek/回填时不要再插一脚：那会把正在进行的回填打断，
+    // 表现出来就是「每隔几秒卡一下」。
+    if (dashPlayer !== null && typeof dashPlayer.busy === 'function' && dashPlayer.busy()) {
+      lastFrameT = t
+      lastFrameAt = now
+      return
+    }
+    try {
+      if (video.seeking === true) {
+        lastFrameT = t
+        lastFrameAt = now
+        return
+      }
+    } catch (e3) {
+      /* ignore */
+    }
+    var rs = 0
+    try {
+      rs = Number(video.readyState) || 0
+    } catch (e) {
+      rs = 0
+    }
+    if (rs >= 2 || !(t >= 2)) {
+      lastFrameT = t
+      lastFrameAt = now
+      return
+    }
+    if (Math.abs(t - lastFrameT) > 0.05) {
+      lastFrameT = t
+      lastFrameAt = now
+      return
+    }
+    // 同一位置、无当前帧，持续 3s：多半是正好停在某个分片边界（某条轨的数据晚了几十毫秒）
+    if (now - lastFrameAt < 3000) return
+    if (now - stuckNudgeAt < 6000) return
+    stuckNudgeAt = now
+    lastFrameAt = now
+    if (dashPlayer !== null) dashPlayer.seek(t + 0.4)
+    else {
+      try {
+        video.currentTime = t + 0.4
+      } catch (e2) {
+        /* ignore */
+      }
+    }
+    setStatus('画面停住了，已尝试继续播放…', '')
+  }
+
+  /**
+   * 当前时间若在片头/片尾区间 → 跳一次。
+   * 优先用 B 站给每集的官方标记（PGC season.episode.skip：op=片头、ed=片尾，单位秒）；
+   * 没有标记的集（普通 BV、部分番剧）才回退到设置里手填的片头/片尾秒数。
+   * 每个区间只自动跳一次（用户手动拖回不会反复跳）。只在可 seek 的 DASH/MSE 高清下生效。
+   */
+  function maybeAutoSkip(t, dur) {
+    var masterOn = st.skipIntro === true
+    if (!masterOn || !st.current) return false
+    if (st.hdEffective !== true) return false
+    if (st.progressDragging) return false
+    // 正在解析/切换（含切清晰度、换集）时不跳，避免和 pendingSeek 抢同一个 seek
+    if (st.busy === true) return false
+    // pendingSeek 是「要从别处恢复到的位置」时才需要让路；=0 只是正常从头播，不拦
+    if (Number(st.pendingSeek) > 0) return false
+    var cur = st.current
+    var sk = cur.skip
+    var officialIntro = false
+    var officialOutro = false
+    var opStart = 0
+    var opEnd = 0
+    var edStart = 0
+    var edEnd = 0
+    if (sk && sk.op && sk.ed) {
+      opStart = Math.max(0, Number(sk.op.start) || 0)
+      opEnd = Math.max(0, Number(sk.op.end) || 0)
+      edStart = Math.max(0, Number(sk.ed.start) || 0)
+      edEnd = Math.max(0, Number(sk.ed.end) || 0)
+      officialIntro = opEnd > opStart + 1
+      officialOutro = edEnd > edStart + 1
+    }
+    // 两个可选的附加项（设置里独立开关，默认开）：
+    //  - skipAd ：片头开始之前的广告/前情提要也跳过（直接从本集开头跳到片头结束）
+    //  - skipRec：片尾之后的下集预告/推荐也跳过（跳过片尾时直接进下一集）
+    var skipAdOn = st.skipAd !== false
+    var skipRecOn = st.skipRec !== false
+    var manualIntro = Math.max(0, Number(st.skipIntroSec) || 0)
+    var manualOutro = Math.max(0, Number(st.skipOutroSec) || 0)
+    // 自定义时长：勾上「片头时长 / 片尾时长」前面的复选框才生效，并且覆盖官方标记。
+    // 没勾就只用官方标记（没有官方标记的那一边就不跳）。
+    var useManualIntro = st.customIntro === true && manualIntro > 0
+    var useManualOutro = st.customOutro === true && manualOutro > 0
+    var useOfficialIntro = officialIntro && !useManualIntro
+    var useOfficialOutro = officialOutro && !useManualOutro
+    if (!useOfficialIntro && !useOfficialOutro) {
+      if (!useManualIntro && !useManualOutro) return false
+      var sumManual = (useManualIntro ? manualIntro : 0) + (useManualOutro ? manualOutro : 0)
+      if (dur <= sumManual + 5) return false // 短片（PV/花絮）不跳
+    }
+    var introEnd = useOfficialIntro ? opEnd : manualIntro
+    if (skipCtx === null || skipCtx.cur !== cur) {
+      skipCtx = { cur: cur, introDone: false, outroDone: false }
+      // 续播位置已经在片头之后：不要再跳片头（否则会把刚恢复的进度拽回去）
+      if (Number(st.resumeTarget) > introEnd + 2) skipCtx.introDone = true
+      st.resumeTarget = null
+    }
+    // 片头：官方标记默认只跳 op 区间（保留 op.start 之前的前情提要/广告）；
+    // 勾上 skipAd 后从一开头（0s）就跳到片头结束，把开头广告也一起跳过。
+    // 手填秒数本来就是从开头起跳，不再区分。
+    var needIntro
+    if (useOfficialIntro) {
+      needIntro = skipAdOn ? t < opEnd - 0.5 : t >= opStart - 0.3 && t < opEnd - 0.5
+    } else if (useManualIntro) {
+      needIntro = t < manualIntro - 0.3
+    } else {
+      needIntro = false
+    }
+    if (!skipCtx.introDone && needIntro) {
+      if (video === null) return false
+      var rs = 0
+      try {
+        rs = Number(video.readyState) || 0
+      } catch (e) {
+        rs = 0
+      }
+      // 官方标记：目标位置不用等缓冲（seek 过去由播放器回填）；
+      // 手填秒数仍要求目标位置已缓冲，避免刚开播只有 init 段时 seek 打断正常回填（会卡死）。
+      var bufferedOk = useOfficialIntro ? videoHasData() : videoBufferCovers(introEnd)
+      if (rs < 2 || !bufferedOk) return false
+      skipCtx.introDone = true
+      // 稍微多前进 0.5s：正好落在区间边界上时，某条轨的第一帧可能晚一点点（元素会停在原地等数据）
+      seekPlaybackTo(useOfficialIntro ? introEnd + 0.5 : introEnd)
+      setStatus(
+        useOfficialIntro
+          ? skipAdOn
+            ? '已跳过开头广告 + 片头（官方标记）'
+            : '已跳过片头（官方标记）'
+          : '已跳过片头 ' + manualIntro + ' 秒',
+        '',
+      )
+      return true
+    }
+    // 片尾
+    var needOutro = useOfficialOutro
+      ? edEnd > edStart + 1 && t >= edStart - 0.2 && t < edEnd - 0.3
+      : useManualOutro && t >= dur - manualOutro
+    if (!skipCtx.outroDone && needOutro) {
+      if (video === null) return false
+      if (useOfficialOutro) {
+        // 勾上「片尾后的预告/推荐也跳过」：到 ed.start 直接进结束流程（下一集/连播/循环），
+        // 既不播 ED 也不播后面那段推荐（那段通常没缓冲，seek 过去还要等回填会卡几秒）。
+        if (skipRecOn) {
+          skipCtx.outroDone = true
+          setStatus('已跳过片尾 + 下集预告/推荐（官方标记）', '')
+          onEnded()
+          return true
+        }
+        // 没勾：只跳过 ED 本身，跳到 ed.end 之后把下集预告/推荐看完，再自然进下一集
+        var rs2 = 0
+        try {
+          rs2 = Number(video.readyState) || 0
+        } catch (e2) {
+          rs2 = 0
+        }
+        // 片尾不要求目标位置已缓冲（缓冲有洞时也必须能跳，否则会「卡在片尾」）
+        if (rs2 < 2) return false
+        skipCtx.outroDone = true
+        // 别正好停在 ed.end 边界，往片尾之后多走 0.6s，保证两轨都已有数据
+        seekPlaybackTo(Math.min(edEnd + 0.6, Math.max(edEnd, dur - 0.5)))
+        setStatus('已跳过片尾（官方标记，保留末尾预告/推荐）', '')
+        return true
+      }
+      skipCtx.outroDone = true
+      setStatus('已跳过片尾 ' + manualOutro + ' 秒', '')
+      onEnded()
+      return true
+    }
+    return false
+  }
+
+  // ── 播放进度同步到 B 站账号（观看历史 / 继续播放）──
+  var lastReportAt = 0
+  var lastReportPlayed = -1
+  var lastReportKey = ''
+  var reportBusy = false
+
+  /**
+   * 上报当前播放进度给账号：每 ~12s 一次，暂停/播完时 force 立即发。
+   * 未登录、旧宿主没有 report 路由、取不到 cid 时静默跳过，绝不影响播放。
+   */
+  function reportProgress(force, finished) {
+    if (!ROUTES.report || !st.loggedIn || !st.current || video === null) return
+    if (reportBusy) return
+    var cur = st.current
+    var cid = Number(cur.cid) || 0
+    if (!cid) return
+    var t = 0
+    try {
+      t = isFinite(video.currentTime) ? video.currentTime : 0
+    } catch (e) {
+      return
+    }
+    if (!(t >= 1)) return
+    var now = Date.now()
+    if (!force && now - lastReportAt < 12000) return
+    var key = String(cur.epId || '') + '|' + String(cur.bvid || '') + '|' + String(cid)
+    if (!force && lastReportKey === key && Math.abs(t - lastReportPlayed) < 3) return
+    lastReportAt = now
+    lastReportPlayed = t
+    lastReportKey = key
+    reportBusy = true
+    var payload = {
+      bvid: cur.bvid || '',
+      aid: Number(cur.aid) || 0,
+      cid: cid,
+      epId: cur.pgc === true ? Number(cur.epId) || 0 : 0,
+      seasonId: cur.pgc === true ? Number(cur.seasonId) || 0 : 0,
+      seasonType: cur.pgc === true ? Number(cur.seasonType) || 0 : 0,
+      playedTime: finished === true ? -1 : Math.round(t),
+      duration: Math.round(Number(cur.duration) || 0),
+    }
+    var settle = function (ok, error) {
+      reportBusy = false
+      st.report = { at: Date.now(), ok: ok === true, error: error ? String(error) : '', played: payload.playedTime }
+    }
+    try {
+      global
+        .fetch(ROUTES.report, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+        .then(function (res) {
+          return res.json()
+        })
+        .then(
+          function (d) {
+            settle(d && d.ok === true, d && d.error)
+          },
+          function (err) {
+            settle(false, err && err.message ? err.message : err)
+          },
+        )
+    } catch (e) {
+      settle(false, e && e.message ? e.message : e)
     }
   }
 
@@ -724,6 +1199,51 @@
   }
 
   /** 把当前进度/时长写到进度条与时间文字。 */
+  // 进度条上标出「跳过片头/片尾」的位置：官方标记优先，没有就用设置里手填的秒数。
+  var skipMarksKey = ''
+  function renderSkipMarks(dur) {
+    if (progressSkipMarks === null) return
+    var cur = st.current
+    var total = Number(dur) || Number(st.duration) || 0
+    var sk = cur && cur.skip
+    var opEnd = sk && sk.op ? Number(sk.op.end) || 0 : 0
+    var edStart = sk && sk.ed ? Number(sk.ed.start) || 0 : 0
+    var manualIntroSec = Math.max(0, Number(st.skipIntroSec) || 0)
+    var manualOutroStart = total > 0 && Number(st.skipOutroSec) > 0 ? Math.max(0, total - Number(st.skipOutroSec)) : 0
+    // 与自动跳过同一套规则：自定义勾上 = 覆盖官方；没勾 = 只有官方标记才跳（没标记就不画标记）
+    var useOfficialIntro = opEnd > 1 && st.customIntro !== true
+    var useManualIntro = st.customIntro === true && manualIntroSec > 1
+    var useOfficialOutro = edStart > 1 && st.customOutro !== true
+    var useManualOutro = st.customOutro === true && manualOutroStart > 1
+    var key = [
+      cur ? cur.epId || cur.bvid || '' : '',
+      Math.round(total * 10),
+      st.skipIntro === true,
+      useOfficialIntro,
+      useManualIntro,
+      useOfficialOutro,
+      useManualOutro,
+      manualIntroSec,
+      Math.round(manualOutroStart),
+    ].join('|')
+    if (key === skipMarksKey) return
+    skipMarksKey = key
+    progressSkipMarks.textContent = ''
+    if (!(total > 0) || st.skipIntro !== true) return
+    var marks = []
+    if (useOfficialIntro) marks.push({ sec: opEnd, cls: 'dsbili-skipmark-intro', title: '片头结束（官方标记） ' + formatTime(opEnd) })
+    else if (useManualIntro) marks.push({ sec: manualIntroSec, cls: 'dsbili-skipmark-intro', title: '片头结束（自定义） ' + formatTime(manualIntroSec) })
+    if (useOfficialOutro) marks.push({ sec: edStart, cls: 'dsbili-skipmark-outro', title: '片尾开始（官方标记） ' + formatTime(edStart) })
+    else if (useManualOutro && manualOutroStart < total - 1) marks.push({ sec: manualOutroStart, cls: 'dsbili-skipmark-outro', title: '片尾开始（自定义） ' + formatTime(manualOutroStart) })
+    for (var i = 0; i < marks.length; i += 1) {
+      var m = marks[i]
+      if (!(m.sec > 0) || m.sec >= total - 0.5) continue
+      var node = el('span', 'dsbili-skipmark ' + m.cls)
+      node.style.left = (m.sec / total) * 100 + '%'
+      node.setAttribute('title', m.title)
+      progressSkipMarks.appendChild(node)
+    }
+  }
   function updateProgressUi() {
     if (video === null) return
     var dur = 0
@@ -736,6 +1256,7 @@
     }
     // 浏览器还没解析出时长时，用播放接口返回的 duration 兜底，保证进度条刻度正确。
     if (dur <= 0 && st.duration > 0) dur = st.duration
+    renderSkipMarks(dur)
     if (progressRange !== null) {
       if (dur > 0) {
         progressRange.max = String(dur)
@@ -771,6 +1292,7 @@
       }
     }
     renderBuffered()
+    updateMiniPlayer()
   }
 
   function showLayer() {
@@ -1321,26 +1843,28 @@
 
   /**
    * B 站同一清晰度会返回多条编码（例如 1080P 同时有 avc1 / hvc1 / av01），
-   * 直接渲染就是「每个清晰度重复 3 个按钮」。这里按高度去重：每档挑一条
-   * **浏览器 MSE 支持、且 H.264 优先**的轨，返回去重后的清晰度列表（按高度降序）。
+   * 直接渲染就是「每个清晰度重复 3 个按钮」。按清晰度 id（qn）分组：每档挑一条
+   * **浏览器 MSE 支持、且 H.264 优先**的轨；返回按高度降序、同高度按 qn 降序。
    */
   function buildQualityList(tracks) {
     if (!tracks || !tracks.length) return []
-    var byHeight = {}
-    var heights = []
+    var byKey = {}
+    var keys = []
     for (var i = 0; i < tracks.length; i += 1) {
       var t = tracks[i]
       if (!t) continue
-      var h = Number(t.height) || 0
-      if (!byHeight[h]) {
-        byHeight[h] = []
-        heights.push(h)
+      // 按清晰度 id（qn）分组：1080P 高清(80)/1080P 高码率(112)、4K 超高清(120)/HDR 真彩(125)
+      // 高度相同但码率/画质不同，不能按 height 去重。
+      var key = Number(t.id) > 0 ? 'q' + Number(t.id) : 'h' + (Number(t.height) || 0)
+      if (!byKey[key]) {
+        byKey[key] = []
+        keys.push(key)
       }
-      byHeight[h].push(t)
+      byKey[key].push(t)
     }
     var out = []
-    for (var k = 0; k < heights.length; k += 1) {
-      var cands = byHeight[heights[k]].slice().sort(function (a, b) {
+    for (var k = 0; k < keys.length; k += 1) {
+      var cands = byKey[keys[k]].slice().sort(function (a, b) {
         var ra = codecRank(a.codecs)
         var rb = codecRank(b.codecs)
         if (ra !== rb) return ra - rb
@@ -1357,9 +1881,97 @@
       out.push(chosen)
     }
     out.sort(function (a, b) {
-      return (Number(b.height) || 0) - (Number(a.height) || 0)
+      var dh = (Number(b.height) || 0) - (Number(a.height) || 0)
+      if (dh) return dh
+      return (Number(b.id) || 0) - (Number(a.id) || 0)
     })
     return out
+  }
+
+  /** 清晰度按钮文案：优先用 support_formats 的官方中文名（1080P 高码率 / 4K 超高清…）。 */
+  function qualityLabelFor(track, formats) {
+    if (!track) return ''
+    var qn = Number(track.id) || 0
+    if (Array.isArray(formats)) {
+      for (var i = 0; i < formats.length; i += 1) {
+        var f = formats[i]
+        if (f && Number(f.quality) === qn) {
+          var name = String(f.new_description || f.description || f.display_desc || '').trim()
+          if (name) return name
+        }
+      }
+    }
+    var label = formatLabel(track.height) || String(qn || '')
+    if (track.frameRate && String(track.frameRate).indexOf('60') !== -1) label += ' 60fps'
+    return label
+  }
+
+  /** 该清晰度是否 HDR（B 站 qn 125=HDR、126=杜比；也兼容文案里带 HDR/杜比的）。 */
+  function qualityIsHdr(track, formats) {
+    var qn = Number(track && track.id) || 0
+    if (qn === 125 || qn === 126) return true
+    if (Array.isArray(formats)) {
+      for (var i = 0; i < formats.length; i += 1) {
+        var f = formats[i]
+        if (f && Number(f.quality) === qn) {
+          var name = String(f.new_description || f.description || f.display_desc || '')
+          if (/HDR|杜比|Dolby/i.test(name)) return true
+        }
+      }
+    }
+    return false
+  }
+
+  /**
+   * SDR 环境下自动选轨时避开 HDR 轨：优先换同高度的 SDR 档（HDR 真彩→4K 超高清），
+   * 没有再换最高的受支持 SDR 档。用户手动点 HDR 不走这里（仍可强制尝试）。
+   */
+  function avoidHdrTrack(index, formats) {
+    if (hdrCapable()) return index
+    var list = st.hdQualities || []
+    var cur = null
+    for (var i = 0; i < list.length; i += 1) {
+      if (Number(list[i].index) === Number(index)) {
+        cur = list[i]
+        break
+      }
+    }
+    if (!cur || !qualityIsHdr(cur, formats)) return index
+    for (var j = 0; j < list.length; j += 1) {
+      var t = list[j]
+      if (
+        Number(t.height) === Number(cur.height) &&
+        !qualityIsHdr(t, formats) &&
+        mseSupports(t.mimeType, t.codecs)
+      ) {
+        return Number(t.index)
+      }
+    }
+    for (var k = 0; k < list.length; k += 1) {
+      var t2 = list[k]
+      if (!qualityIsHdr(t2, formats) && mseSupports(t2.mimeType, t2.codecs)) return Number(t2.index)
+    }
+    return index
+  }
+
+  /**
+   * 当前窗口/显示器是否支持 HDR 视频。
+   * `dynamic-range: high`（视频用 video-dynamic-range）是浏览器给出的真实能力检测；
+   * 不支持时 HDR 轨会被系统/浏览器当 SDR 处理或发灰，这时应优先 4K SDR 而不是 HDR。
+   */
+  var hdrCapableCache = null
+  function hdrCapable() {
+    if (hdrCapableCache !== null) return hdrCapableCache
+    hdrCapableCache = false
+    try {
+      if (typeof global.matchMedia === 'function') {
+        if (global.matchMedia('(video-dynamic-range: high)').matches) hdrCapableCache = true
+        else if (global.matchMedia('(dynamic-range: high)').matches) hdrCapableCache = true
+      }
+    } catch (e) {
+      hdrCapableCache = false
+    }
+    return hdrCapableCache
   }
 
   /** data.videoTracks 里按 raw index 取轨；若该轨不被支持则回落首个可用清晰度。 */
@@ -1369,6 +1981,9 @@
     var wanted = list[st.dashVideoIndex]
     if (wanted && mseSupports(wanted.mimeType, wanted.codecs)) return wanted
     var qualities = Array.isArray(st.hdQualities) && st.hdQualities.length ? st.hdQualities : buildQualityList(list)
+    for (var qi = 0; qi < qualities.length; qi += 1) {
+      if (mseSupports(qualities[qi].mimeType, qualities[qi].codecs)) return qualities[qi]
+    }
     return qualities[0] || wanted || list[0]
   }
 
@@ -1429,7 +2044,18 @@
       status: 'create',
       reason: '',
       phase: 'create@0',
-      env: { origin: global.location ? String(global.location.origin || '') : '', base: absBase },
+      env: {
+        origin: global.location ? String(global.location.origin || '') : '',
+        base: absBase,
+        idx: Number(vt.index),
+        height: Number(vt.height) || 0,
+        codec: String(vt.codecs || ''),
+        // 关键：这台机器的 MSE 到底认不认这条轨的编码（hvc1/av01 可能因硬件而异）
+        mse: mseSupports(vt.mimeType, vt.codecs),
+        // 当前窗口/显示器是否 HDR；不支持时 HDR 轨会按 SDR 输出（发灰）
+        hdrCapable: hdrCapable(),
+        isHdrTrack: qualityIsHdr(vt, data.supportFormats),
+      },
       at: Date.now(),
     }
     // MSE 的 blob 源不参与原生 loop：关掉 loop，让 ended 事件由 onEnded 统一处理
@@ -1449,6 +2075,15 @@
     if (Number(st.duration) > 0) {
       horizon = Math.min(240, Math.max(60, Math.round(Number(st.duration) * 0.25)))
     }
+    // 4K/HDR 码率可达 10~24 Mbps：再按 240s 预算会占几百 MB 的 MSE buffer，
+    // 触发 QuotaExceeded 反复回收（掉帧/卡顿）。按码率把预缓冲封顶在 ~96MB。
+    var vtBandwidth = Number(vt.bandwidth) || 0
+    if (vtBandwidth > 0) {
+      var horizonByRate = Math.round((96 * 1024 * 1024 * 8) / vtBandwidth)
+      if (horizonByRate < horizon) horizon = Math.max(20, horizonByRate)
+    }
+    st.dashHorizon = horizon
+    if (st.hdDiag && st.hdDiag.env) st.hdDiag.env.horizon = horizon
     dashPlayer = lib.create({
       video: video,
       duration: st.duration,
@@ -1508,11 +2143,20 @@
       onFallback: function (reason) {
         seekPlayPending = false
         st.hdFallback = reason || 'MSE 回退'
+        // 把失败瞬间每条轨的进度快照落盘：phase 能区分卡在「拉 headers / 读 body /
+        // 解析 init / append init」哪一步，避免只看到笼统的「初始化超时」。
+        var snap = null
+        try {
+          if (dashPlayer && typeof dashPlayer.diag === 'function') snap = dashPlayer.diag()
+        } catch (e) {
+          snap = null
+        }
         st.hdDiag = {
           reason: st.hdFallback,
           status: 'fallback',
           phase: dashPhases.join(''),
           env: { origin: global.location ? String(global.location.origin || '') : '', base: absBase },
+          tracks: snap,
           at: Date.now(),
         }
         // 立刻落盘，重启/排障时能直接看到卡在哪一阶段。
@@ -1530,6 +2174,8 @@
         recordPhase(s)
         if (s === 'ready') {
           st.hdEffective = true
+          // 新一轮 MSE 已就绪：清掉回退锁，之后切画质再失败也能正常回退。
+          degrading = false
           switchingSrc = false
           try {
             video.setAttribute('data-mse', '1')
@@ -1540,6 +2186,7 @@
           if (st.pendingSeek !== null && dashPlayer !== null) {
             var target = st.pendingSeek
             st.pendingSeek = null
+            st.resumeTarget = Number(target) > 2 ? Number(target) : null
             dashPlayer.seek(target)
           }
           // 「ready」只表示 init 段已就绪，媒体分片还没到——此时露画面只会是黑屏，
@@ -1677,6 +2324,49 @@
     degrading = true
     // 回退也要保住当前进度（否则会被观感成“从头播”）。
     var pos = currentPlayPos()
+    // 4K/HDR 这类 >1080 的轨失败（超时/解码不支持）时，先退回 1080P 档而不是直接掉到 720p 单文件。
+    if (st.current && st.current.hd === true && Array.isArray(st.hdQualities) && st.hdQualities.length) {
+      var curTr = null
+      for (var cti = 0; cti < st.hdQualities.length; cti += 1) {
+        if (Number(st.hdQualities[cti].index) === Number(st.dashVideoIndex)) {
+          curTr = st.hdQualities[cti]
+          break
+        }
+      }
+      if (curTr && Number(curTr.height) > 1080) {
+        var safeTr = null
+        for (var sfi = 0; sfi < st.hdQualities.length; sfi += 1) {
+          var q = st.hdQualities[sfi]
+          if (
+            Number(q.height) <= 1080 &&
+            mseSupports(q.mimeType, q.codecs) &&
+            (hdrCapable() || !qualityIsHdr(q, st.current.supportFormats))
+          ) {
+            safeTr = q
+            break
+          }
+        }
+        if (safeTr && isFinite(Number(safeTr.index))) {
+          destroyDash()
+          st.hdEffective = false
+          st.hdFallback = ''
+          st.dashVideoIndex = Number(safeTr.index)
+          if (Number(safeTr.id) > 0) st.preferredQn = Number(safeTr.id)
+          var safeName = qualityLabelFor(safeTr, st.current.supportFormats) || (formatLabel(safeTr.height) + 'P')
+          setStatus('当前清晰度播放失败，已自动切回 ' + safeName, 'error')
+          syncButtons()
+          syncQuality()
+          if (st.current && currentInput()) {
+            if (pos !== null) st.pendingSeek = pos
+            switchingSrc = true
+            loadAndPlay(currentInput(), { autoPlay: st.playing === true, hd: true })
+          }
+          persist()
+          resetDegrading()
+          return
+        }
+      }
+    }
     destroyDash()
     st.hdEffective = false
     st.hdFallback = reason || '已回退 720p'
@@ -1735,7 +2425,8 @@
       }
     } else if (st.current && currentInput()) {
       if (pos !== null) st.pendingSeek = pos
-      loadAndPlay(currentInput(), { hd: true })
+      // 暂停时打开高清保持暂停；原来在播才自动播
+      loadAndPlay(currentInput(), { hd: true, autoPlay: st.playing === true })
     } else {
       // 还没有当前视频：让后续播出的第一支直接上高清（loadAndPlay 缺省跟 st.hd）。
       var typed = inputEl && inputEl.value ? inputEl.value : ''
@@ -1755,13 +2446,28 @@
     var idx = Number(rawIndex)
     if (!isFinite(idx)) return
     st.dashVideoIndex = idx
+    // 记住用户选的清晰度 qn（不是 index：换视频/重启后分轨顺序可能变），
+    // 重启/换集后若该 qn 仍可用就自动选它。
+    var chosenTrack = null
+    if (st.current && Array.isArray(st.hdQualities)) {
+      for (var qi = 0; qi < st.hdQualities.length; qi += 1) {
+        if (Number(st.hdQualities[qi].index) === idx) {
+          chosenTrack = st.hdQualities[qi]
+          break
+        }
+      }
+    }
+    if (chosenTrack && Number(chosenTrack.id) > 0) st.preferredQn = Number(chosenTrack.id)
     persist()
     syncQuality()
-    if (st.hdEffective && st.current && st.current.hd === true) {
+    // 已生效 → 立刻切轨；还在初始化（dashPlayer 已建、hdEffective 尚为 false）也要重开，
+    // 否则只是按钮高亮变了、实际播的还是旧轨。
+    if (st.current && st.current.hd === true && (st.hdEffective || dashPlayer !== null)) {
       var pos = currentPlayPos()
       if (pos !== null) st.pendingSeek = pos
       st.hdFallback = ''
-      startDash(st.current, true)
+      // 保持原来的播放/暂停状态：暂停时切清晰度不该自动开播
+      startDash(st.current, st.playing === true)
     }
   }
 
@@ -1774,6 +2480,20 @@
   /** 渲染画质控件状态（高清开关文案 + 去重后的清晰度按钮）。 */
   function syncQuality() {
     var isPgc = !!(st.current && st.current.pgc === true)
+    var formats = st.current && Array.isArray(st.current.supportFormats) ? st.current.supportFormats : null
+    var currentTrack = null
+    if (st.current && Array.isArray(st.hdQualities)) {
+      for (var qci = 0; qci < st.hdQualities.length; qci += 1) {
+        if (Number(st.hdQualities[qci].index) === Number(st.dashVideoIndex)) {
+          currentTrack = st.hdQualities[qci]
+          break
+        }
+      }
+    }
+    var currentQualityName = currentTrack ? qualityLabelFor(currentTrack, formats) : ''
+    var currentIsHdr = currentTrack ? qualityIsHdr(currentTrack, formats) : false
+    // 当前屏/窗口不支持 HDR 时，HDR 轨会被当 SDR 处理（画面发灰），明确提示。
+    var hdrHint = currentIsHdr && !hdrCapable() ? '（当前屏不支持 HDR）' : ''
     if (hdBtn !== null) {
       hdBtn.setAttribute('data-on', st.hd || (isPgc && st.current.hd === true) ? '1' : '0')
       hdBtn.textContent = st.hd ? '⬆ 高清已开' : '⬆ 高清'
@@ -1783,7 +2503,7 @@
       if (isPgc) {
         // 番剧：DASH 分轨匿名也能拿到（480p），所以不看 st.hd（那是 BV 的登录高清偏好）。
         if (st.current.trial === true && st.current.hd !== true) label = '试看（单文件）'
-        else if (st.hdEffective) label = (formatLabel(st.current.height) || 'DASH') + ' 高清'
+        else if (st.hdEffective) label = currentQualityName || (formatLabel(st.current.height) || 'DASH')
         else if (st.current.hd === true) label = 'DASH 分轨…'
         else label = '单文件'
       } else if (!st.hd) {
@@ -1792,8 +2512,9 @@
             ? (formatLabel(st.dashHeight) || '720P') + '（DASH 分轨）'
             : '720p 单文件'
       } else if (st.hdFallback && !st.hdEffective) label = '本视频回退 720p'
-      else if (st.hdEffective && st.current) label = (formatLabel(st.current.height) || st.current.quality || '') + ' 高清'
+      else if (st.hdEffective && st.current) label = currentQualityName || (formatLabel(st.current.height) || st.current.quality || '') + ' 高清'
       else label = '高清…'
+      if (hdrHint && label && label.indexOf('回退') === -1) label += hdrHint
       hdStateEl.textContent = label
     }
     if (qualityWrap === null) return
@@ -1810,12 +2531,23 @@
     for (var i = 0; i < qualities.length; i += 1) {
       ;(function (track) {
         var rawIdx = isFinite(Number(track.index)) ? Number(track.index) : i
-        var label = formatLabel(track.height) || String(track.id || '')
-        if (track.frameRate && String(track.frameRate).indexOf('60') !== -1) label += ' 60fps'
+        var label = qualityLabelFor(track, formats) || formatLabel(track.height) || String(track.id || '')
         var btn = el('button', 'dsbili-btn dsbili-hd-btn', label)
         btn.setAttribute('data-index', String(rawIdx))
         btn.setAttribute('data-on', rawIdx === Number(st.dashVideoIndex) ? '1' : '0')
-        btn.setAttribute('title', label + ' · ' + (track.codecs || '') + (track.bandwidth ? ' · ' + Math.round(Number(track.bandwidth) / 1000) + 'kbps' : ''))
+        var titleParts = [
+          label,
+          track.codecs || '',
+          track.bandwidth ? Math.round(Number(track.bandwidth) / 1000) + 'kbps' : '',
+        ].filter(Boolean)
+        if (qualityIsHdr(track, formats)) {
+          btn.setAttribute('data-hdr', '1')
+          if (!hdrCapable()) {
+            btn.setAttribute('data-noHdr', '1')
+            titleParts.push('当前显示器/窗口不支持 HDR，画面可能发灰；可改选 4K 超高清（SDR）')
+          }
+        }
+        btn.setAttribute('title', titleParts.join(' · '))
         btn.addEventListener('click', function () {
           setHdQuality(rawIdx)
         })
@@ -1928,7 +2660,8 @@
           if (!data || data.ok !== true) {
             var message = (data && data.error) || '解析失败'
             setStatus(message, 'error')
-            onVideoFailedInCarousel()
+            // 手动粘贴/点番剧集失败时不要自动跳到列表下一支（否则会像“随机播放”）。
+            if (!(opts && opts.manual === true)) onVideoFailedInCarousel()
             syncButtons()
             return
           }
@@ -1944,6 +2677,35 @@
           }
           // 换视频后分P数可能变小：pid 越界则回落到第一P。
           if (Array.isArray(data.pages) && data.pages.length && st.pid > data.pages.length) st.pid = 1
+          // 选集菜单 + 分页：新播放的集自动落到所属菜单/页。
+          var secIdx = -1
+          if (data.section === true && Array.isArray(data.sections)) {
+            for (var sgi = 0; sgi < data.sections.length; sgi += 1) {
+              var sg = data.sections[sgi]
+              if (sg && Array.isArray(sg.episodes) && sg.episodes.some((e) => Number(e.epId) === Number(data.epId))) {
+                secIdx = sgi
+                break
+              }
+            }
+          }
+          if (secIdx >= 0) {
+            st.episodeTab = 'sec:' + secIdx
+            var secEps = data.sections[secIdx].episodes || []
+            var secAt = secEps.findIndex((e) => Number(e.epId) === Number(data.epId))
+            st.episodePage = secAt >= 0 ? Math.floor(secAt / EPISODE_PAGE_SIZE) + 1 : 1
+          } else if (
+            data.season &&
+            Array.isArray(data.season.episodes) &&
+            data.season.episodes.length > 1 &&
+            (!Array.isArray(data.pages) || data.pages.length <= 1)
+          ) {
+            st.episodeTab = 'collection'
+            var collAt = data.season.episodes.findIndex((e) => e.bvid === data.bvid)
+            st.episodePage = collAt >= 0 ? Math.floor(collAt / EPISODE_PAGE_SIZE) + 1 : 1
+          } else {
+            st.episodeTab = 'main'
+            st.episodePage = st.pid > 0 ? Math.ceil(st.pid / EPISODE_PAGE_SIZE) : 1
+          }
           syncPages()
           // 开启弹幕时，换/载视频自动装载新 cid 的弹幕池。
           if (st.dm && data.cid) startDanmaku(data.cid)
@@ -1960,7 +2722,57 @@
               data.dash && isFinite(Number(data.dash.defaultVideoIndex)) ? Number(data.dash.defaultVideoIndex) : 0
             var defTrack = data.videoTracks && data.videoTracks[defRaw]
             if (!defTrack || !mseSupports(defTrack.mimeType, defTrack.codecs)) {
-              defRaw = st.hdQualities.length && isFinite(Number(st.hdQualities[0].index)) ? Number(st.hdQualities[0].index) : 0
+              // 默认轨编码不支持时，挑第一条浏览器支持的清晰度（别落到不支持的 4K HDR）。
+              var firstSupported = null
+              for (var dqi = 0; dqi < st.hdQualities.length; dqi += 1) {
+                if (mseSupports(st.hdQualities[dqi].mimeType, st.hdQualities[dqi].codecs)) {
+                  firstSupported = st.hdQualities[dqi]
+                  break
+                }
+              }
+              defRaw = firstSupported && isFinite(Number(firstSupported.index))
+                ? Number(firstSupported.index)
+                : st.hdQualities.length && isFinite(Number(st.hdQualities[0].index))
+                  ? Number(st.hdQualities[0].index)
+                  : 0
+            }
+            // 用户上次选过的清晰度（preferredQn）：本视频仍有该档且编码支持 → 沿用，
+            // 不再每次重启/换集都回到默认的 1080P。没有这一档就保持上面的默认。
+            var prefQn = Number(st.preferredQn) > 0 ? Number(st.preferredQn) : 0
+            if (prefQn > 0 && !hdrCapable() && qualityIsHdr({ id: prefQn }, data.supportFormats)) {
+              // 当前显示环境不支持 HDR：自动改用同高度的 SDR 档（HDR 真彩 → 4K 超高清），
+              // 没有同高度 SDR 就回默认档。preferredQn 保持原值，将来接 HDR 屏仍能用。
+              var wantHeight = 0
+              for (var hqi = 0; hqi < st.hdQualities.length; hqi += 1) {
+                if (Number(st.hdQualities[hqi].id) === prefQn) {
+                  wantHeight = Number(st.hdQualities[hqi].height) || 0
+                  break
+                }
+              }
+              var sdrPick = null
+              for (var sqi = 0; sqi < st.hdQualities.length; sqi += 1) {
+                var sq = st.hdQualities[sqi]
+                if (
+                  wantHeight > 0 &&
+                  Number(sq.height) === wantHeight &&
+                  !qualityIsHdr(sq, data.supportFormats) &&
+                  mseSupports(sq.mimeType, sq.codecs)
+                ) {
+                  sdrPick = sq
+                  break
+                }
+              }
+              if (sdrPick && isFinite(Number(sdrPick.index))) defRaw = Number(sdrPick.index)
+              prefQn = 0
+            }
+            if (prefQn > 0) {
+              for (var pqi = 0; pqi < st.hdQualities.length; pqi += 1) {
+                var prefTrack = st.hdQualities[pqi]
+                if (Number(prefTrack.id) === prefQn && mseSupports(prefTrack.mimeType, prefTrack.codecs)) {
+                  defRaw = Number(prefTrack.index)
+                  break
+                }
+              }
             }
             // 关高清（锁 720P 档）时：B 站对 DASH 请求可能无视 qn 返回全部分轨（从高到低），
             // 默认 index 0 会播成 1080P、和「720P（DASH 分轨）」标签打架——这里主动选
@@ -1975,6 +2787,8 @@
               }
               if (capped && isFinite(Number(capped.index))) defRaw = Number(capped.index)
             }
+            // SDR 环境：默认档/兜底档也不能自动落到 HDR 轨（B 站默认档可能就指向 HDR）。
+            defRaw = avoidHdrTrack(defRaw, data.supportFormats)
             st.dashVideoIndex = defRaw
             st.dashAudioIndex = data.dash && isFinite(Number(data.dash.defaultAudioIndex)) ? Number(data.dash.defaultAudioIndex) : 0
             st.hdFallback = ''
@@ -2004,6 +2818,7 @@
             // startDash 自己会写「高清缓冲中…」→ MSE 真正就绪（ready）才写「高清播放中」，
             // 避免请求还卡着就骗用户说在播（这正是之前「提示播放中但没画面」的观感来源）。
             startDash(data, autoPlay)
+            if (data.sectionFallback) setStatus('正片尚未上线，先播放预告 / PV', '')
             updateNow()
             syncButtons()
             syncQuality()
@@ -2064,7 +2879,10 @@
           syncButtons()
           syncQuality()
           var trialNote = trialText(data)
-          if (trialNote) {
+          if (data.sectionFallback) {
+            setStatus('正片尚未上线，先播放预告 / PV', '')
+            playingPending = false
+          } else if (trialNote) {
             // 会员集没有大会员时平台只给试看片段：**必须明确写「试看」**，不能静默当正片播。
             setStatus(trialNote + ' · 已按试看片段播放', '')
             playingPending = false
@@ -2159,6 +2977,43 @@
     playQueueIndex(st.index - 1)
   }
 
+  /** 当前是否处于可逐集切换的番剧正片（多话、非预告/花絮）。 */
+  function episodeNavAvailable() {
+    if (!st.current || st.current.pgc !== true || st.current.section === true) return false
+    var pages = st.current.pages
+    if (!Array.isArray(pages) || pages.length <= 1) return false
+    var pid = Number(st.pid) || 0
+    return pid >= 1 && pid <= pages.length
+  }
+
+  /**
+   * 上一集 / 下一集：番剧多话时由「上一支 / 下一支」按钮和悬浮胶囊的下一支调用；
+   * 非番剧（或单集）返回 false，调用方回落到原来的队列上一支/下一支。
+   */
+  function stepEpisode(delta) {
+    if (!episodeNavAvailable()) return false
+    var pages = st.current.pages
+    var target = Math.round(Number(st.pid) || 1) + delta
+    if (target < 1) {
+      setStatus('已是第一集', '')
+      return true
+    }
+    if (target > pages.length) {
+      setStatus('已是最后一集', '')
+      return true
+    }
+    playPage(target)
+    return true
+  }
+
+  function prevNav() {
+    if (!stepEpisode(-1)) prev()
+  }
+
+  function nextNav() {
+    if (!stepEpisode(1)) next()
+  }
+
   /**
    * 切到本视频的第 pid 个分P（1-based）。
    * 「点分P按钮」和「P1 播完自动播 P2」共用这一条路，避免两边行为不一致。
@@ -2190,7 +3045,7 @@
     // 番剧的「集」就是独立 ep：必须用 ep<id> 重新解析，不能拿空 bvid 去请求。
     // 番剧不传 hd：它匿名也能拿 DASH，传 hd:false 会强制退回单文件（切集后画质/seek 反而变差）。
     var pageHd = st.current && st.current.pgc === true ? undefined : st.hd === true
-    loadAndPlay(page && page.epId ? 'ep' + page.epId : currentInput(), { pid: want, hd: pageHd })
+    loadAndPlay(page && page.epId ? 'ep' + page.epId : currentInput(), { pid: want, hd: pageHd, manual: true })
     syncPages()
     persist()
     return true
@@ -2199,6 +3054,8 @@
   function onEnded() {
     if (endHandled) return
     endHandled = true
+    // 播完 / 跳过片尾：上报「看完」（B 站约定 played_time = -1）
+    reportProgress(true, true)
     // 分P 优先：同一支视频还有下一P 就先播下一P，**不能直接跳到列表下一支**
     //（这正是「P1 播完直接播下一个视频」的根因——老逻辑一上来就 carousel/next()）。
     // 预告/花絮（section）不属于正片序列：播完不自动跳下一话，只走循环/连播。
@@ -2312,6 +3169,17 @@
           status: 'live',
           reason: prevDiag.reason || '',
           phase: prevDiag.phase || '',
+          horizon: st.dashHorizon || null,
+          skip: skipCtx && skipCtx.cur === st.current ? { introDone: skipCtx.introDone === true, outroDone: skipCtx.outroDone === true } : null,
+          io: ioStats,
+          dm: {
+            fps: dmFps,
+            active: dmActive.length,
+            rvfc: dmRvfcHas === true,
+            rvfcApi: !!(video && typeof video.requestVideoFrameCallback === 'function'),
+            rvfcTotal: dmRvfcTotal,
+            stepMs: dmStepMs,
+          },
           diag: dashPlayer.diag(),
           thumbProbe: probe,
           frames: {
@@ -2336,6 +3204,12 @@
       return
     }
     if (!(dur > 0)) return
+    // 自动跳过片头 / 片尾（每个媒体只自动跳一次；用户手动拖回片头不会反复跳）
+    // 播放进度同步到账号（内部有 12s 节流）
+    reportProgress(false)
+    // 画面卡死（没有当前帧且时间不再前进）→ 轻微前进自愈
+    recoverStuckFrame(t)
+    if (maybeAutoSkip(t, dur)) return
     // 回到中段（seek/重播）→ 允许下一次结束再次触发。
     if (t < dur - 2) {
       endHandled = false
@@ -2358,6 +3232,37 @@
       ended = false
     }
     if (t >= dur - 0.5 && (manual || ended)) onEnded()
+  }
+
+  /**
+   * 播放页实时帧率显示：每秒用 getVideoPlaybackQuality 的 totalVideoFrames 增量算「实际出帧 fps」，
+   * 同时显示这一秒新增的丢帧数。卡顿时可以直接看是解码/合成掉帧（fps 掉、丢帧涨）还是
+   * 单纯在等数据（fps=0、丢帧不涨）。
+   */
+  function startFpsMeter() {
+    if (fpsTimer !== null || typeof global.setInterval !== 'function') return
+    fpsTimer = global.setInterval(function () {
+      if (fpsEl === null || video === null) return
+      var q = null
+      try {
+        q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null
+      } catch (e) {
+        q = null
+      }
+      if (!q) {
+        fpsEl.textContent = ''
+        return
+      }
+      var frames = Number(q.totalVideoFrames) || 0
+      var dropped = Number(q.droppedVideoFrames) || 0
+      var now = Date.now()
+      if (fpsLast && now > fpsLast.at) {
+        var fps = Math.round(((frames - fpsLast.frames) * 1000) / (now - fpsLast.at))
+        var drop = Math.max(0, Math.round(dropped - fpsLast.drop))
+        fpsEl.textContent = (fps > 0 ? fps + 'fps' : '暂停') + (drop > 0 ? ' · 丢' + drop : '')
+      }
+      fpsLast = { frames: frames, drop: dropped, at: now }
+    }, 1000)
   }
 
   function startEndWatchdog() {
@@ -2449,12 +3354,14 @@
         }
         renderAccount()
         applyDefaultSource()
+        reloadQueueIfSourceMismatch()
       },
       function () {
         st.authBusy = false
         st.authReady = true
         renderAccount()
         applyDefaultSource()
+        reloadQueueIfSourceMismatch()
       },
     )
   }
@@ -2628,6 +3535,18 @@
         row.appendChild(av)
       }
       row.appendChild(el('span', 'dsbili-account-name', st.account.uname))
+      if (st.account.vip) {
+        var vipEl = el('span', 'dsbili-account-vip', st.account.vipLabel || '大会员')
+        var due = Number(st.account.vipDueDate) || 0
+        if (due > 0) {
+          try {
+            vipEl.setAttribute('title', '大会员有效期至 ' + new Date(due).toLocaleDateString('zh-CN'))
+          } catch (e) {
+            /* ignore */
+          }
+        }
+        row.appendChild(vipEl)
+      }
       var logoutBtn = el('button', 'dsbili-btn dsbili-account-logout', '退出登录')
       logoutBtn.addEventListener('click', doLogout)
       row.appendChild(logoutBtn)
@@ -2785,7 +3704,7 @@
       return
     }
     if (!info) {
-      updateStatusEl.textContent = '当前版本 v' + str(d.version) + '（点「检查更新」看有没有新版）'
+      updateStatusEl.textContent = '当前版本 v' + str(cfg.version) + '（点「检查更新」看有没有新版）'
       updateStatusEl.setAttribute('data-level', '')
       return
     }
@@ -2831,18 +3750,40 @@
         settle(data && typeof data === 'object' ? data : { ok: false, error: '检查更新返回异常' })
       },
       function (error) {
-        settle({ ok: false, error: '检查更新失败：' + (error && error.message ? error.message : error), current: str(d.version) })
+        settle({ ok: false, error: '检查更新失败：' + (error && error.message ? error.message : error), current: str(cfg.version) })
       },
     )
   }
 
   // ────────────────────────────── 队列 ──────────────────────────────
 
+  /** 切换来源/筛选时先清空旧列表，避免「选中番剧却还显示热门」的错配。 */
+  function clearViewQueue() {
+    st.queue = []
+    st.index = -1
+    renderList()
+  }
+
+  /** 列表请求序号：切换来源后旧请求晚到也不能覆盖新列表（“选番剧却显示推荐”的竞态）。 */
+  var queueReqSeq = 0
+  /** 当前列表实际对应的来源（启动时用于发现「来源已恢复但列表还是旧来源」）。 */
+  var queueSource = ''
+
+  /** 启动竞态兜底：状态恢复出的来源与列表实际来源不一致时重新拉一次。 */
+  function reloadQueueIfSourceMismatch() {
+    if (!st.authReady) return
+    if (queueSource !== st.source) {
+      clearViewQueue()
+      loadQueue()
+    }
+  }
+
   function loadQueue() {
     if (st.source === 'pgc') return loadPgcQueue()
     if (!ROUTES.queue) return Promise.resolve()
-    if (st.queueBusy) return Promise.resolve()
+    var seq = ++queueReqSeq
     st.queueBusy = true
+    queueSource = st.source
     var label =
       st.source === 'ranking'
         ? '排行榜'
@@ -2862,6 +3803,7 @@
       { cache: 'no-store' },
     ).then(
       function (data) {
+        if (seq !== queueReqSeq) return // 旧来源的晚到响应：丢弃
         st.queueBusy = false
         if (!data || data.ok !== true) {
           setStatus((data && data.error) || '队列加载失败', 'error')
@@ -2877,6 +3819,7 @@
         setStatus('已加载 ' + st.queue.length + ' 支视频', 'ok')
       },
       function (error) {
+        if (seq !== queueReqSeq) return
         st.queueBusy = false
         setStatus('队列请求失败：' + (error && error.message ? error.message : error), 'error')
       },
@@ -2889,8 +3832,11 @@
       setStatus('当前宿主不支持番剧列表（请升级插件）', 'error')
       return Promise.resolve()
     }
-    if (st.queueBusy) return Promise.resolve()
+    var seq = ++queueReqSeq
     st.queueBusy = true
+    queueSource = 'pgc'
+    // 旧列表不是番剧（例如刚从热门切过来）时立刻清空，别让用户以为番剧列表就是热门。
+    if (st.queue.length && !(st.queue[0] && st.queue[0].kind === 'pgc')) clearViewQueue()
     var modeText =
       st.pgcMode === 'follow' ? '正在追' : st.pgcMode === 'update' ? '最近更新' : '索引'
     setStatus('加载番剧' + modeText + '…', '')
@@ -2914,8 +3860,10 @@
     }
     return fetchJson(q, { cache: 'no-store' }).then(
       function (data) {
+        if (seq !== queueReqSeq) return
         st.queueBusy = false
         if (!data || data.ok !== true) {
+          clearViewQueue()
           setStatus((data && data.error) || '番剧列表加载失败', 'error')
           return
         }
@@ -2934,7 +3882,9 @@
         }
       },
       function (error) {
+        if (seq !== queueReqSeq) return
         st.queueBusy = false
+        clearViewQueue()
         setStatus('番剧列表请求失败：' + (error && error.message ? error.message : error), 'error')
       },
     )
@@ -2969,19 +3919,22 @@
     persist()
   }
 
-  /** 应用面板位置（标题栏拖动后会记住，重启恢复）。 */
-  function applyPanelPos(pos) {
+  /** 应用面板位置（标题栏拖动后会记住，重启恢复）。size 可选，缩放时避免强制 layout 读取。 */
+  function applyPanelPos(pos, size) {
     if (panel === null || !isObj(pos)) return
     var left = num(pos.left, NaN, -100000, 100000)
     var top = num(pos.top, NaN, -100000, 100000)
     if (left !== left || top !== top) return
     // 夹进当前视口，避免换了窗口尺寸/分辨率后面板跑到屏幕外或右侧被裁。
-    var w = panel.offsetWidth || 300
-    var h = panel.offsetHeight || 320
+    var w = size && size.w > 0 ? Number(size.w) : panel.offsetWidth || 300
+    var h = size && size.h > 0 ? Number(size.h) : panel.offsetHeight || 320
     var maxLeft = Math.max(0, (global.innerWidth || 0) - w - 8)
     var maxTop = Math.max(0, (global.innerHeight || 0) - Math.min(h, 120))
+    // 不要贴到窗口最顶：DSH 桌面壳自带标题栏/工具条，贴顶时上半截会被宿主接走，
+    // 表现为「标题栏上半部分拖不动、往下一点才能拖」。
+    var minTop = Math.min(36, maxTop)
     left = Math.max(0, Math.min(maxLeft, left))
-    top = Math.max(0, Math.min(maxTop, top))
+    top = Math.max(minTop, Math.min(maxTop, top))
     st.panelPos = { left: Math.round(left), top: Math.round(top) }
     try {
       panel.style.left = Math.round(left) + 'px'
@@ -3037,14 +3990,26 @@
       dmSpeed: st.dmSpeed,
       dmArea: st.dmArea,
       pid: Math.floor(Number(st.pid) || 1),
-      surface: st.surface,
-      veil: st.veil,
-      veilLight: st.veilLight,
+      // 清屏期间 st.surface/veil 被临时置 0；落盘仍然写用户原值（取消清屏后要还原）
+      surface: st.clear && st.clearSaved ? st.clearSaved.surface : st.surface,
+      veil: st.clear && st.clearSaved ? st.clearSaved.veil : st.veil,
+      veilLight: st.clear && st.clearSaved ? st.clearSaved.veilLight : st.veilLight,
       fit: st.fit,
       preserveBg: st.preserveBg,
       rate: st.rate,
+      skipIntro: st.skipIntro === true,
+      skipAd: st.skipAd !== false,
+      skipRec: st.skipRec !== false,
+      customIntro: st.customIntro === true,
+      customOutro: st.customOutro === true,
+      skipIntroSec: st.skipIntroSec,
+      skipOutroSec: st.skipOutroSec,
+      report: st.report || null,
       launcher: st.launcher || null,
       panelPos: st.panelPos || null,
+      panelSize: st.panelSize || null,
+      episodeOpen: st.episodeOpen !== false,
+      navCollapsed: st.navCollapsed === true,
       tab: st.tab,
       resume: st.resume,
       // 下载保存目录（面板里设过的自定义目录，下次启动继续用，不再弹「另存为」）。
@@ -3054,6 +4019,7 @@
       // 高清开关与清晰度选择要跨重启记住（登录态下才生效）。
       hd: st.hd === true,
       hdQuality: st.hdQuality,
+      preferredQn: st.preferredQn || 0,
       // MSE 诊断（排障用：最近状态 + 回退原因）。
       hdDiag: st.hdDiag || null,
       bvid: st.current && st.current.bvid ? st.current.bvid : '',
@@ -3146,6 +4112,15 @@
         if (s.fit === 'cover' || s.fit === 'width') st.fit = s.fit
         if (typeof s.preserveBg === 'boolean') st.preserveBg = s.preserveBg
         st.rate = num(s.rate, st.rate, 0.25, 4)
+        // 总开关：兼容上一版拆开的 skipOutro（任一为真即算开）
+        st.skipIntro = s.skipIntro === true || s.skipOutro === true
+        // 可选附加项（默认开）：跳过片头前的广告/前情、跳过片尾后的预告/推荐
+        st.skipAd = typeof s.skipAd === 'boolean' ? s.skipAd : true
+        st.skipRec = typeof s.skipRec === 'boolean' ? s.skipRec : true
+        st.customIntro = s.customIntro === true
+        st.customOutro = s.customOutro === true
+        st.skipIntroSec = Math.round(num(s.skipIntroSec, st.skipIntroSec, 0, 3600))
+        st.skipOutroSec = Math.round(num(s.skipOutroSec, st.skipOutroSec, 0, 3600))
         st.resume = s.resume !== false
         // 下载保存目录：记住用户设过的路径，下载时直接落盘（不再弹「另存为」）。
         st.downloadDir = typeof s.downloadDir === 'string' ? s.downloadDir.trim() : ''
@@ -3154,6 +4129,7 @@
         // 高清偏好恢复。
         st.hd = s.hd === true
         st.hdQuality = num(s.hdQuality, st.hdQuality, 1, 999)
+        st.preferredQn = Number(s.preferredQn) > 0 ? Math.floor(Number(s.preferredQn)) : 0
         // 专注模式（隐藏画面）也是持久状态：上次退出时开着，重启后应当保持隐藏，
         // 而不是把画面直接亮出来。必须在 syncControls / 续播之前恢复。
         st.focusOff = s.focusOff === true
@@ -3167,6 +4143,11 @@
         st.dmArea = num(s.dmArea, 100, 25, 100)
         if (s.launcher) applyLauncherPos(s.launcher)
         if (s.panelPos) applyPanelPos(s.panelPos)
+        if (s.panelSize) applyPanelSize(s.panelSize)
+        if (typeof s.episodeOpen === 'boolean') st.episodeOpen = s.episodeOpen
+        st.navCollapsed = s.navCollapsed === true
+        applyNavCollapsed()
+        applyEpisodeOpen()
         if (typeof s.tab === 'string' && panelSetTab) panelSetTab(s.tab)
         // 续播输入：番剧按 epId（'ep<id>'），普通视频仍按 bvid。不要用 bvid 覆盖已恢复的
         // 番剧输入框（番剧 bvid 为空，会把输入框清空）。
@@ -3182,6 +4163,11 @@
         renderDirControls()
         // 来源策略可能依赖登录态（已登录默认首页推荐），两者都就绪后再定一次。
         applyDefaultSource()
+        // 启动竞态：refreshAuth 可能在状态恢复前先按默认来源拉了一次列表；
+        // 恢复出的 source/pgcMode 与列表实际来源不一致时，等登录态就绪后重新拉，
+        // 避免「选中的是番剧/电影，列表还是首页推荐」。
+        if (st.authReady) reloadQueueIfSourceMismatch()
+        else global.setTimeout(reloadQueueIfSourceMismatch, 250)
         // 启动续播：只要记过视频就恢复它（含「暂停时退出」的情况）——上次在播就自动播，
         // 上次是暂停的就加载回原位但保持暂停，避免重启后视频丢失、点播放变成从列表重选。
         // 专注模式下不自动播、也不显示画面（loadAndPlay 会按 st.focusOff 处理）。
@@ -4122,6 +5108,7 @@
           if (st.pgcMode === m.id) return
           st.pgcMode = m.id
           st.pgcPage = 1
+          clearViewQueue()
           syncButtons()
           loadQueue()
           persist()
@@ -4156,6 +5143,7 @@
           if (st.pgcMode === 'follow') st.pgcFollowType = c.v
           else st.pgcSeasonType = c.v
           st.pgcPage = 1
+          clearViewQueue()
           syncButtons()
           loadQueue()
           persist()
@@ -4166,6 +5154,7 @@
     pgcBar.appendChild(catRow)
 
     var ctrl = el('div', 'dsbili-btnrow')
+    ctrl.setAttribute('data-pgc-controls', '1')
     if (st.pgcMode === 'index') {
       var sel = el('select', 'dsbili-sort')
       sel.setAttribute('title', '排序：综合 / 最多播放 / 最近更新 / 最高评分')
@@ -4184,6 +5173,7 @@
       sel.addEventListener('change', function () {
         st.pgcOrder = Number(sel.value) || 0
         st.pgcPage = 1
+        clearViewQueue()
         syncButtons()
         loadQueue()
         persist()
@@ -4229,6 +5219,7 @@
     if (settingsClearBtn !== null) settingsClearBtn.setAttribute('data-on', st.clear ? '1' : '0')
     if (miniFocusBtn !== null) miniFocusBtn.setAttribute('data-on', st.focusOff ? '1' : '0')
     if (rateVal !== null) rateVal.textContent = String(st.rate) + 'x'
+    if (rateRange !== null) rateRange.value = String(st.rate)
     for (var rbi = 0; rbi < rateButtons.length; rbi += 1) {
       var rb = rateButtons[rbi]
       rb.setAttribute('data-on', Number(rb.getAttribute('data-rate')) === st.rate ? '1' : '0')
@@ -4260,8 +5251,18 @@
       updateBtn.textContent = st.updateBusy ? '⏳ 检查中…' : '🔄 检查更新'
     }
     syncDmSettings()
-    if (prevBtn !== null) prevBtn.disabled = st.busy
-    if (nextBtn !== null) nextBtn.disabled = st.busy
+    var epNavNow = episodeNavAvailable()
+    if (prevBtn !== null) {
+      prevBtn.disabled = st.busy
+      prevBtn.textContent = epNavNow ? '⏮ 上一集' : '⏮ 上一支'
+      prevBtn.setAttribute('title', epNavNow ? '上一集' : '上一支')
+    }
+    if (nextBtn !== null) {
+      nextBtn.disabled = st.busy
+      nextBtn.textContent = epNavNow ? '⏭ 下一集' : '⏭ 下一支'
+      nextBtn.setAttribute('title', epNavNow ? '下一集' : '下一支')
+    }
+    if (miniNextBtn !== null) miniNextBtn.setAttribute('title', epNavNow ? '下一集' : '下一支')
     if (srcPopular !== null) srcPopular.setAttribute('aria-pressed', st.source === 'popular' ? 'true' : 'false')
     if (srcRanking !== null) srcRanking.setAttribute('aria-pressed', st.source === 'ranking' ? 'true' : 'false')
     if (srcDanceUp !== null) srcDanceUp.setAttribute('aria-pressed', st.source === 'danceup' ? 'true' : 'false')
@@ -4272,6 +5273,10 @@
         /* ignore */
       }
     }
+    if (srcDanceUpSortWrap !== null) {
+      if (st.source === 'danceup') srcDanceUpSortWrap.removeAttribute('hidden')
+      else srcDanceUpSortWrap.setAttribute('hidden', '')
+    }
     if (srcFeed !== null) srcFeed.setAttribute('aria-pressed', st.source === 'feed' ? 'true' : 'false')
     if (srcPgc !== null) srcPgc.setAttribute('aria-pressed', st.source === 'pgc' ? 'true' : 'false')
     renderPgcBar()
@@ -4281,10 +5286,19 @@
     if (surfaceRange !== null) surfaceRange.value = String(Math.round(st.surface * 100))
     if (veilRange !== null) veilRange.value = String(Math.round(st.veil * 100))
     syncDownloadButton()
+    updateMiniPlayer()
   }
 
   function syncControls() {
     syncButtons()
+    // 恢复状态后把「跳过片头片尾」的控件也同步回真实值（否则重启后勾选框看起来没保存）
+    if (skipToggle !== null) skipToggle.checked = st.skipIntro === true
+    if (skipAdToggle !== null) skipAdToggle.checked = st.skipAd !== false
+    if (skipRecToggle !== null) skipRecToggle.checked = st.skipRec !== false
+    if (skipCustomIntroToggle !== null) skipCustomIntroToggle.checked = st.customIntro === true
+    if (skipCustomOutroToggle !== null) skipCustomOutroToggle.checked = st.customOutro === true
+    if (skipIntroInput !== null) skipIntroInput.value = String(Math.round(Number(st.skipIntroSec) || 0))
+    if (skipOutroInput !== null) skipOutroInput.value = String(Math.round(Number(st.skipOutroSec) || 0))
     if (carouselBtn !== null) carouselBtn.setAttribute('aria-pressed', st.carousel ? 'true' : 'false')
     if (video !== null) video.loop = !st.carousel && st.loop === true
     if (inputEl !== null && st.current) {
@@ -4313,28 +5327,43 @@
       ;(function (idx) {
         var item = st.queue[idx]
         var isPgc = item && item.kind === 'pgc'
-        var row = el('div', isPgc ? 'dsbili-item dsbili-item-pgc' : 'dsbili-item')
+        var coverSrc = String((item && (item.cover || item.pic)) || '').replace(/^http:\/\//i, 'https://')
+        var hasCover = isPgc || !!coverSrc
+        var row = el('div', hasCover ? (isPgc ? 'dsbili-item dsbili-item-pgc' : 'dsbili-item dsbili-item-cover-item') : 'dsbili-item')
         row.setAttribute('data-index', String(idx))
         if (isPgc) row.setAttribute('data-kind', 'pgc')
         if (idx === st.index) row.setAttribute('data-active', '1')
         var indexEl = el('span', 'dsbili-item-index', String(idx + 1))
         row.appendChild(indexEl)
-        if (isPgc) {
+        if (hasCover) {
           var cover = el('img', 'dsbili-item-cover')
           cover.alt = ''
           cover.setAttribute('loading', 'lazy')
           cover.setAttribute('referrerpolicy', 'no-referrer')
-          if (item.cover) cover.src = item.cover
+          if (coverSrc) cover.src = coverSrc
           else cover.style.display = 'none'
+          // B站封面 http 混合内容/防盗链失败时不要留破图标，退回纯文字行。
+          cover.onerror = function () {
+            this.style.display = 'none'
+          }
           row.appendChild(cover)
+        }
+        if (hasCover) {
           var bodyEl = el('div', 'dsbili-item-body')
-          bodyEl.appendChild(el('span', 'dsbili-item-title', item.title || 'ss' + item.seasonId))
+          bodyEl.appendChild(el('span', 'dsbili-item-title', item.title || item.bvid || 'ss' + item.seasonId))
           var subParts = []
-          if (item.subtitle) subParts.push(item.subtitle)
-          if (item.updateText && item.updateText !== item.subtitle) subParts.push(item.updateText)
-          if (item.orderText) subParts.push(item.orderText)
+          if (isPgc) {
+            if (item.subtitle) subParts.push(item.subtitle)
+            if (item.updateText && item.updateText !== item.subtitle) subParts.push(item.updateText)
+            if (item.orderText) subParts.push(item.orderText)
+          } else {
+            if (item.owner) subParts.push(item.owner)
+            if (Number(item.duration) > 0) subParts.push(formatTime(item.duration))
+            if (item.tname) subParts.push(item.tname)
+            if (item.bvid) subParts.push(item.bvid)
+          }
           if (subParts.length) bodyEl.appendChild(el('span', 'dsbili-item-sub', subParts.join(' · ')))
-          if (item.badge) bodyEl.appendChild(el('span', 'dsbili-item-badge', item.badge))
+          if (isPgc && item.badge) bodyEl.appendChild(el('span', 'dsbili-item-badge', item.badge))
           row.appendChild(bodyEl)
         } else {
           var titleNode = el('span', 'dsbili-item-title', item.title || item.bvid || '(无标题)')
@@ -4391,8 +5420,45 @@
   function applyClear() {
     var html = doc.documentElement
     if (!html) return
-    if (st.clear) html.setAttribute('data-dsbili-clear', 'on')
-    else html.removeAttribute('data-dsbili-clear')
+    if (st.clear) {
+      // 清屏：临时把「界面不透明度」「蒙版浓度」置 0（关闭这两个效果），先存下原值。
+      if (!st.clearSaved) {
+        st.clearSaved = { surface: st.surface, veil: st.veil, veilLight: st.veilLight }
+      }
+      html.setAttribute('data-dsbili-clear', 'on')
+      st.surface = 0
+      st.veil = 0
+      st.veilLight = 0
+      syncSurfaceUi()
+      if (st.started) applySurface(true)
+      applyVeil()
+    } else {
+      html.removeAttribute('data-dsbili-clear')
+      if (st.clearSaved) {
+        // 取消清屏：还原清屏前的不透明度/蒙版浓度
+        st.surface = clamp01(st.clearSaved.surface)
+        st.veil = clamp01(st.clearSaved.veil)
+        st.veilLight = clamp01(st.clearSaved.veilLight)
+        st.clearSaved = null
+        syncSurfaceUi()
+        if (st.started) applySurface(true)
+        applyVeil()
+      }
+    }
+  }
+
+  /** 把 st.surface / st.veil 同步到设置页的滑块与数值（清屏置 0 / 还原时都走这里）。 */
+  function syncSurfaceUi() {
+    if (surfaceRange !== null) {
+      surfaceRange.value = String(Math.round(st.surface * 100))
+      surfaceRange.disabled = st.clear === true
+    }
+    if (surfaceVal !== null) surfaceVal.textContent = Math.round(st.surface * 100) + '%'
+    if (veilRange !== null) {
+      veilRange.value = String(Math.round(st.veil * 100))
+      veilRange.disabled = st.clear === true
+    }
+    if (veilVal !== null) veilVal.textContent = Math.round(st.veil * 100) + '%'
   }
 
   /** 专注切换（隐藏/恢复视频画面）。面板按钮与悬浮胶囊的「专」共用。 */
@@ -4492,133 +5558,292 @@
   }
 
   /** 渲染分P/选集选择器（正片）与番剧预告/花絮行；只有多 P / 多集才显示。 */
+  /** 选集折叠区开/关（播放页）。 */
+  function applyEpisodeOpen() {
+    if (episodeBox !== null) episodeBox.setAttribute('data-open', st.episodeOpen === false ? '0' : '1')
+  }
+
+  /** 应用左侧导航的展开/收起状态（收起后只显示图标）。 */
+  function applyNavCollapsed() {
+    if (navEl === null) return
+    var collapsed = st.navCollapsed === true
+    navEl.setAttribute('data-collapsed', collapsed ? '1' : '0')
+    if (navToggleEl !== null) {
+      navToggleEl.textContent = collapsed ? '»' : '«'
+      navToggleEl.setAttribute('title', collapsed ? '展开侧边栏' : '收起侧边栏')
+      navToggleEl.setAttribute('aria-expanded', collapsed ? 'false' : 'true')
+      navToggleEl.setAttribute('aria-label', collapsed ? '展开侧边栏' : '收起侧边栏')
+    }
+  }
+
+  /** 点击侧栏底部按钮：在「图标+文字」和「仅图标」之间切换并记住。 */
+  function toggleNavCollapsed() {
+    st.navCollapsed = st.navCollapsed !== true
+    applyNavCollapsed()
+    persist()
+  }
+
+  /** 横向滚动容器：鼠标悬停时把滚轮（deltaY/deltaX）转为左右滚动。 */
+  function bindHorizontalWheel(node) {
+    if (!node || typeof node.addEventListener !== 'function') return
+    node.addEventListener(
+      'wheel',
+      function (ev) {
+        if (!ev || node.scrollWidth <= node.clientWidth + 1) return
+        var delta = Number(ev.deltaY) || Number(ev.deltaX) || 0
+        if (!delta) return
+        var max = node.scrollWidth - node.clientWidth
+        var next = Math.max(0, Math.min(max, node.scrollLeft + delta))
+        if (next === node.scrollLeft) return
+        if (ev.preventDefault) ev.preventDefault()
+        node.scrollLeft = next
+      },
+      { passive: false },
+    )
+  }
+
   function syncPages() {
     if (pageWrap === null) return
     var pages = st.current && Array.isArray(st.current.pages) && st.current.pages.length ? st.current.pages : []
     var sections = st.current && Array.isArray(st.current.sections) ? st.current.sections : []
     var isPgc = !!(st.current && st.current.pgc === true)
     var curEpId = st.current ? Number(st.current.epId) || 0 : 0
-    while (pageWrap.children && pageWrap.children.length) pageWrap.removeChild(pageWrap.children[0])
-    while (sectionWrap !== null && sectionWrap.children && sectionWrap.children.length) {
-      sectionWrap.removeChild(sectionWrap.children[0])
-    }
-    st.pages = pages
+    var season = st.current && st.current.season && typeof st.current.season === 'object' ? st.current.season : null
+    var seasonEps = season && Array.isArray(season.episodes) ? season.episodes.filter((e) => e && e.bvid) : []
+    var hasSections = sections.some((g) => g && Array.isArray(g.episodes) && g.episodes.length > 0)
+    var hasCollection = seasonEps.length > 1
 
-    // 正片选集
-    if (pages.length <= 1) {
-      pageWrap.setAttribute('hidden', '')
-    } else if (isPgc && pages.length > 120) {
-      // 长篇剧（如「外来媳妇本地郎」4000+ 集）不能渲染几千个按钮：改为
-      // 「上一话 / 第N话 / 共M话 / 跳集」紧凑控件，避免主线程卡死、点了像没反应。
-      pageWrap.removeAttribute('hidden')
-      pageWrap.appendChild(el('span', 'dsbili-rowhead-span', '选集'))
-      var curPage = Math.max(1, Math.min(Number(st.pid) || 1, pages.length))
-      pageWrap.appendChild(el('span', 'dsbili-page-info', '第' + curPage + '话 / 共' + pages.length + '话'))
-      var prevPageBtn = el('button', 'dsbili-btn', '上一话')
-      prevPageBtn.disabled = curPage <= 1
-      prevPageBtn.addEventListener('click', function () {
-        if (st.current === null) return
-        playPage(curPage - 1)
+    // 同级菜单：正片选集 / 每个预告花絮分组 / UP 主合集。
+    var tabs = []
+    if (pages.length > 0) {
+      tabs.push({
+        key: 'main',
+        label: '选集' + (pages.length > 1 ? ' · ' + pages.length : ''),
+        kind: 'page',
+        items: pages,
       })
-      pageWrap.appendChild(prevPageBtn)
-      var nextPageBtn = el('button', 'dsbili-btn', '下一话')
-      nextPageBtn.disabled = curPage >= pages.length
-      nextPageBtn.addEventListener('click', function () {
-        if (st.current === null) return
-        playPage(curPage + 1)
+    }
+    for (var gi = 0; gi < sections.length; gi += 1) {
+      var group = sections[gi]
+      if (!group || !Array.isArray(group.episodes) || !group.episodes.length) continue
+      var rawGroupTitle = group.title || '预告'
+      var groupTitle = /^(其他|花絮|PV|预告|预告片)$/.test(rawGroupTitle) ? '预告/花絮' : rawGroupTitle
+      tabs.push({
+        key: 'sec:' + gi,
+        label: groupTitle + ' · ' + group.episodes.length,
+        kind: 'section',
+        items: group.episodes,
+        sectionTitle: groupTitle,
       })
-      pageWrap.appendChild(nextPageBtn)
-      var jumpInput = el('input', 'dsbili-page-jump')
-      jumpInput.type = 'number'
-      jumpInput.min = '1'
-      jumpInput.max = String(pages.length)
-      jumpInput.value = String(curPage)
-      jumpInput.setAttribute('title', '输入集号后按回车/点「跳集」')
-      var jumpTo = function () {
-        if (st.current === null) return
-        var n = Math.max(1, Math.min(Number(jumpInput.value) || 1, pages.length))
-        jumpInput.value = String(n)
-        playPage(n)
+    }
+    if (hasCollection) {
+      tabs.push({
+        key: 'collection',
+        label: '合集 · ' + seasonEps.length,
+        kind: 'collection',
+        items: seasonEps,
+        seasonTitle: season.title || '播放列表',
+      })
+    }
+
+    var TAB_BY_KEY = {}
+    for (var ti = 0; ti < tabs.length; ti += 1) TAB_BY_KEY[tabs[ti].key] = tabs[ti]
+
+    if (!tabs.length) {
+      episodeBox.setAttribute('hidden', '')
+      sectionWrap.setAttribute('hidden', '')
+      episodePagerEl.setAttribute('hidden', '')
+      return
+    }
+    // 单个正片且没有任何预告/合集：保持旧行为，不显示选集框。
+    if (tabs.length === 1 && tabs[0].kind === 'page' && pages.length <= 1 && !hasSections && !hasCollection) {
+      episodeBox.setAttribute('hidden', '')
+      return
+    }
+    episodeBox.removeAttribute('hidden')
+    episodeBox.setAttribute('data-fill', tabs.length > 1 || tabs[0].items.length > 1 ? '1' : '0')
+    sectionWrap.removeAttribute('hidden')
+
+    function currentIndexIn(tab) {
+      if (!tab) return -1
+      if (tab.kind === 'page') return Math.max(0, (Number(st.pid) || 1) - 1)
+      if (tab.kind === 'section') {
+        return tab.items.findIndex((e) => Number(e.epId) === curEpId)
       }
-      jumpInput.addEventListener('keydown', function (ev) {
-        if (ev && ev.key === 'Enter') jumpTo()
-      })
-      pageWrap.appendChild(jumpInput)
-      var jumpBtn = el('button', 'dsbili-btn', '跳集')
-      jumpBtn.addEventListener('click', jumpTo)
-      pageWrap.appendChild(jumpBtn)
-    } else {
-      pageWrap.removeAttribute('hidden')
-      var head = el('span', 'dsbili-rowhead-span', isPgc ? '选集' : '分P')
-      pageWrap.appendChild(head)
-      for (var i = 0; i < pages.length; i += 1) {
-        ;(function (pageIdx) {
-          var p = pages[pageIdx]
-          // 番剧：按钮文案按「第N话」，小标题放进 title 提示；普通视频维持 P1/P2。
-          var label = isPgc ? p && p.epLabel ? p.epLabel : '第' + (pageIdx + 1) + '话' : String(pageIdx + 1)
-          var btn = el('button', 'dsbili-btn dsbili-page-btn', label)
-          btn.setAttribute('data-page', String(pageIdx + 1))
+      if (tab.kind === 'collection') {
+        return tab.items.findIndex((e) => st.current && e.bvid === st.current.bvid)
+      }
+      return -1
+    }
+    function pageForTab(tab) {
+      var idx = currentIndexIn(tab)
+      return idx >= 0 ? Math.floor(idx / EPISODE_PAGE_SIZE) + 1 : 1
+    }
+
+    var activeTab = TAB_BY_KEY[st.episodeTab] || null
+    if (!activeTab && curEpId) {
+      for (var ci = 0; ci < tabs.length; ci += 1) {
+        if (tabs[ci].kind === 'section' && currentIndexIn(tabs[ci]) >= 0) {
+          activeTab = tabs[ci]
+          break
+        }
+      }
+    }
+    if (!activeTab) activeTab = tabs[0]
+    st.episodeTab = activeTab.key
+
+    if (episodeSummaryEl !== null) {
+      var summary = '选集'
+      if (isPgc) {
+        var label = st.current && st.current.epLabel ? st.current.epLabel : '第' + Math.max(1, Number(st.pid) || 1) + '话'
+        summary = pages.length > 1 ? '选集 · ' + label + ' / 共' + pages.length + '话' : '选集'
+        if (hasSections) summary += ' · 含预告'
+      } else if (hasCollection) {
+        summary = '合集 · ' + (season.title || '播放列表') + ' · ' + seasonEps.length + ' 集'
+        if (pages.length > 1) summary += ' · 分P' + pages.length
+      } else if (pages.length > 1) {
+        summary = '分P · P' + Math.max(1, Number(st.pid) || 1) + ' / 共' + pages.length + 'P'
+      }
+      episodeSummaryEl.textContent = summary
+    }
+    applyEpisodeOpen()
+
+    // 菜单：横向滚动，同一时间只有一个 active。
+    while (sectionWrap.children && sectionWrap.children.length) sectionWrap.removeChild(sectionWrap.children[0])
+    for (var ti2 = 0; ti2 < tabs.length; ti2 += 1) {
+      ;(function (tab) {
+        var tabBtn = el('button', 'dsbili-btn dsbili-episode-tab', tab.label)
+        tabBtn.setAttribute('data-tab', tab.key)
+        tabBtn.setAttribute('data-on', tab.key === activeTab.key ? '1' : '0')
+        tabBtn.addEventListener('click', function () {
+          if (st.episodeTab === tab.key) return
+          st.episodeTab = tab.key
+          st.episodePage = pageForTab(tab)
+          syncPages()
+        })
+        sectionWrap.appendChild(tabBtn)
+      })(tabs[ti2])
+    }
+    if (tabs.length <= 1) sectionWrap.setAttribute('hidden', '')
+    else sectionWrap.removeAttribute('hidden')
+
+    // 统一内容区：当前菜单的 50 个条目。
+    while (pageWrap.children && pageWrap.children.length) pageWrap.removeChild(pageWrap.children[0])
+    pageWrap.removeAttribute('hidden')
+    var items = activeTab.items
+    var pageCount = Math.max(1, Math.ceil(items.length / EPISODE_PAGE_SIZE))
+    var epPage = Math.min(Math.max(1, Number(st.episodePage) || 1), pageCount)
+    st.episodePage = epPage
+    var pageStart = (epPage - 1) * EPISODE_PAGE_SIZE
+    var pageEnd = Math.min(items.length, pageStart + EPISODE_PAGE_SIZE)
+
+    for (var idx = pageStart; idx < pageEnd; idx += 1) {
+      ;(function (globalIdx) {
+        var item = items[globalIdx]
+        var btn = null
+        if (activeTab.kind === 'page') {
+          var p = item
+          var label = isPgc
+            ? p && p.epLabel
+              ? p.epLabel
+              : '第' + (globalIdx + 1) + '话'
+            : 'P' + (globalIdx + 1) + (p && p.part ? ' · ' + p.part : '')
+          btn = el('button', 'dsbili-btn dsbili-page-btn', label)
+          btn.setAttribute('data-page', String(globalIdx + 1))
+          if (!isPgc && p && p.part) btn.setAttribute('data-part', p.part)
           if (isPgc && p && p.epId) btn.setAttribute('data-ep', String(p.epId))
-          // 会员/付费/限免用 CSS ::after 小标签标出来（不改变按钮 textContent，测试可断言）。
           if (isPgc && p && p.badgeText) btn.setAttribute('data-badge', p.badgeText)
           btn.setAttribute(
             'title',
             isPgc
-              ? (p && p.epLabel ? p.epLabel : '第' + (pageIdx + 1) + '话') +
+              ? (p && p.epLabel ? p.epLabel : '第' + (globalIdx + 1) + '话') +
                   (p && p.longTitle ? ' · ' + p.longTitle : '') +
                   (p && p.badgeText ? ' · ' + p.badgeText : '')
-              : 'P' + (pageIdx + 1) + (p && p.part ? ' · ' + p.part : ''),
+              : 'P' + (globalIdx + 1) + (p && p.part ? ' · ' + p.part : ''),
           )
-          var active = isPgc ? curEpId === Number(p && p.epId) : st.pid === pageIdx + 1
-          btn.setAttribute('data-on', active ? '1' : '0')
+          btn.setAttribute('data-on', (isPgc ? curEpId === Number(p && p.epId) : st.pid === globalIdx + 1) ? '1' : '0')
           btn.addEventListener('click', function () {
             if (st.current === null) return
-            playPage(pageIdx + 1)
+            playPage(globalIdx + 1)
           })
-          pageWrap.appendChild(btn)
-        })(i)
-      }
+        } else if (activeTab.kind === 'section') {
+          var sec = item
+          btn = el('button', 'dsbili-btn dsbili-section-btn', sec.epLabel || sec.title || '预告')
+          btn.setAttribute('data-ep', String(sec.epId))
+          btn.setAttribute('data-section', '1')
+          if (sec.badgeText) btn.setAttribute('data-badge', sec.badgeText)
+          btn.setAttribute(
+            'title',
+            [activeTab.sectionTitle, sec.longTitle || sec.epLabel, sec.duration > 0 ? formatTime(sec.duration) : '']
+              .filter(Boolean)
+              .join(' · '),
+          )
+          btn.setAttribute('data-on', curEpId === Number(sec.epId) ? '1' : '0')
+          btn.addEventListener('click', function () {
+            if (!st.current) return
+            if (Number(st.current.epId) === Number(sec.epId)) return
+            loadAndPlay('ep' + sec.epId, { pid: 1, manual: true })
+          })
+        } else {
+          var ep = item
+          btn = el('button', 'dsbili-btn dsbili-collection-btn', String(globalIdx + 1))
+          btn.setAttribute('data-bvid', ep.bvid)
+          btn.setAttribute(
+            'title',
+            '第' + (globalIdx + 1) + '集' + (ep.title ? ' · ' + ep.title : '') + (ep.duration > 0 ? ' · ' + formatTime(ep.duration) : ''),
+          )
+          btn.setAttribute('data-on', st.current && st.current.bvid === ep.bvid ? '1' : '0')
+          btn.addEventListener('click', function () {
+            if (!st.current) return
+            if (st.current.bvid === ep.bvid && Number(st.pid) === Number(ep.page || 1)) return
+            loadAndPlay(ep.bvid, { pid: Number(ep.page) || 1, manual: true })
+          })
+        }
+        pageWrap.appendChild(btn)
+      })(idx)
     }
 
-    // 预告 / 花絮 / PV / 声优节目（season.section）：单独一行，按分组标题 + 小按钮。
-    if (sectionWrap !== null) {
-      var hasSections = isPgc && sections.some((g) => g && Array.isArray(g.episodes) && g.episodes.length > 0)
-      if (!hasSections) {
-        sectionWrap.setAttribute('hidden', '')
+    // 翻页固定在选集框底部（不随内容滚动）。
+    if (episodePagerEl !== null) {
+      episodePagerEl.textContent = ''
+      if (pageCount <= 1) {
+        episodePagerEl.setAttribute('hidden', '')
       } else {
-        sectionWrap.removeAttribute('hidden')
-        for (var gi = 0; gi < sections.length; gi += 1) {
-          var group = sections[gi]
-          if (!group || !Array.isArray(group.episodes) || !group.episodes.length) continue
-          // 平台分组标题有时只叫「其他」「花絮」，看不出是预告；补成人话，别让用户找不到。
-          var rawGroupTitle = group.title || '预告'
-          var groupTitle = /^(其他|花絮|PV|预告|预告片)$/.test(rawGroupTitle) ? '预告/花絮' : rawGroupTitle
-          var groupHead = el('span', 'dsbili-rowhead-span dsbili-section-head', groupTitle)
-          sectionWrap.appendChild(groupHead)
-          for (var si = 0; si < group.episodes.length; si += 1) {
-            ;(function (sec, headTitle) {
-              var secLabel = sec.epLabel || sec.title || '预告'
-              var btn = el('button', 'dsbili-btn dsbili-section-btn', secLabel)
-              btn.setAttribute('data-ep', String(sec.epId))
-              btn.setAttribute('data-section', '1')
-              if (sec.badgeText) btn.setAttribute('data-badge', sec.badgeText)
-              btn.setAttribute(
-                'title',
-                [headTitle, sec.longTitle || sec.epLabel, sec.duration > 0 ? formatTime(sec.duration) : '']
-                  .filter(Boolean)
-                  .join(' · '),
-              )
-              btn.setAttribute('data-on', curEpId === Number(sec.epId) ? '1' : '0')
-              btn.addEventListener('click', function () {
-                if (!st.current) return
-                if (Number(st.current.epId) === Number(sec.epId)) return
-                // 花絮/预告也是独立 ep：直接按 ep 解析；pid 只用于兜底正片。
-                loadAndPlay('ep' + sec.epId, { pid: 1 })
-              })
-              sectionWrap.appendChild(btn)
-            })(group.episodes[si], groupTitle)
+        episodePagerEl.removeAttribute('hidden')
+        var prevBtn = el('button', 'dsbili-btn dsbili-pager-btn', '上一页')
+        prevBtn.disabled = epPage <= 1
+        prevBtn.addEventListener('click', function () {
+          if (st.episodePage <= 1) return
+          st.episodePage -= 1
+          syncPages()
+        })
+        var info = el('span', 'dsbili-page-info', '第 ' + epPage + ' / ' + pageCount + ' 页')
+        var nextBtn = el('button', 'dsbili-btn dsbili-pager-btn', '下一页')
+        nextBtn.disabled = epPage >= pageCount
+        nextBtn.addEventListener('click', function () {
+          if (st.episodePage >= pageCount) return
+          st.episodePage += 1
+          syncPages()
+        })
+        var jumpInput = el('input', 'dsbili-episode-page-input')
+        jumpInput.type = 'number'
+        jumpInput.min = '1'
+        jumpInput.max = String(pageCount)
+        jumpInput.value = String(epPage)
+        jumpInput.setAttribute('title', '输入页码后回车跳转')
+        jumpInput.addEventListener('keydown', function (ev) {
+          if (ev && ev.key === 'Enter') {
+            var n = Math.floor(Number(jumpInput.value) || 0)
+            if (n >= 1) {
+              st.episodePage = Math.min(pageCount, n)
+              syncPages()
+            }
           }
-        }
+        })
+        episodePagerEl.appendChild(prevBtn)
+        episodePagerEl.appendChild(info)
+        episodePagerEl.appendChild(jumpInput)
+        episodePagerEl.appendChild(nextBtn)
       }
     }
   }
@@ -4654,8 +5879,17 @@
         dmCanvas.style.height = Math.round(rect.height) + 'px'
         dmCanvas.style.opacity = String(num(st.dmOpacity, 80, 10, 100) / 100)
       }
+      if (dmLayer !== null && dmLayer.style) {
+        dmLayer.style.left = Math.round(rect.left) + 'px'
+        dmLayer.style.top = Math.round(rect.top) + 'px'
+        dmLayer.style.width = Math.round(rect.width) + 'px'
+        dmLayer.style.height = Math.round(rect.height) + 'px'
+        dmLayer.style.opacity = String(num(st.dmOpacity, 80, 10, 100) / 100)
+      }
       var w = Math.max(1, Math.round(rect.width))
       var h = Math.max(1, Math.round(rect.height))
+      dmW = w
+      dmH = h
       if (dmCanvas.width !== w) dmCanvas.width = w
       if (dmCanvas.height !== h) dmCanvas.height = h
     } catch (e) {
@@ -4663,9 +5897,14 @@
     }
   }
 
-  /** 基础字号：按视频显示高度比例（约 5%），并夹在 14~32px，再乘用户字号百分比。 */
+  /**
+   * 基础字号：对齐 B 站播放器（1080p 下默认 25px，按画面高度等比缩放）。
+   * 之前按 5% 高度算，在 900px 高的画面上会给到 32px（≈官方 1.5 倍），
+   * 显得又大又挤。
+   */
   function dmFontPx(h) {
-    var base = Math.max(14, Math.min(32, Math.round((Number(h) || 0) * 0.05)))
+    var base = Math.round((Number(h) || 0) * (25 / 1080))
+    base = Math.max(12, Math.min(30, base))
     return Math.max(10, Math.min(72, Math.round(base * (num(st.dmSize, 100, 50, 200) / 100))))
   }
 
@@ -4673,6 +5912,13 @@
     if (dmCanvas !== null && dmCanvas.style) {
       try {
         dmCanvas.style.opacity = String(num(st.dmOpacity, 80, 10, 100) / 100)
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    if (dmLayer !== null && dmLayer.style) {
+      try {
+        dmLayer.style.opacity = String(num(st.dmOpacity, 80, 10, 100) / 100)
       } catch (e) {
         /* ignore */
       }
@@ -4703,23 +5949,33 @@
   }
 
   /** 拉取并装载某支视频（cid）的弹幕池。 */
+  var dmRetries = 0
   function startDanmaku(cid) {
     stopDanmaku()
     if (!ROUTES.dm) return
     if (!st.dm || !cid) return
     dmResize()
-    fetchJson(ROUTES.dm + '?cid=' + encodeURIComponent(String(cid)), { cache: 'no-store' }).then(
+    var dmDur = Number(st.duration) || Number(st.current && st.current.duration) || 0
+    fetchJson(ROUTES.dm + '?cid=' + encodeURIComponent(String(cid)) + '&dur=' + Math.round(dmDur), { cache: 'no-store' }).then(
       function (data) {
         if (!st.dm || dmCanvas === null) return
         if (!data || data.ok !== true) {
-          setStatus((data && data.error) || '弹幕获取失败，已隐藏', 'error')
+          var msg = (data && data.error) || '弹幕获取失败，已隐藏'
+          setStatus(msg, 'error')
+          // 412 = B 站限流/风控：20s 后自动重试（最多 3 次），不用手动开关弹幕
+          if (/412/.test(String(msg)) && dmRetries < 3) {
+            dmRetries += 1
+            global.setTimeout(function () {
+              if (st.dm === true && st.current && String(st.current.cid) === String(cid)) startDanmaku(cid)
+            }, 20000)
+          }
           return
         }
+        dmRetries = 0
         dmList = Array.isArray(data.list) ? data.list : []
         dmIndex = 0
         dmActive = []
         dmLastTime = 0
-        dmLaneSeed = 0
         if (dmList.length && dmRaf === null) startDmLoop()
       },
       noop,
@@ -4735,6 +5991,23 @@
       }
       dmRaf = null
     }
+    if (dmRvfcId) {
+      try {
+        if (video !== null && typeof video.cancelVideoFrameCallback === 'function') video.cancelVideoFrameCallback(dmRvfcId)
+      } catch (e) {
+        /* ignore */
+      }
+      dmRvfcId = 0
+    }
+    dmRvfcHas = false
+    dmClockReady = false
+    dmFps = 0
+    dmFpsFrames = 0
+    dmFpsAt = 0
+    dmDomClear()
+    dmDomPaused = false
+    dmResync = false
+    dmDomSyncAt = 0
     dmActive = []
     dmList = null
     if (dmCtx !== null && dmCanvas !== null) {
@@ -4769,34 +6042,173 @@
     return i
   }
 
+  function dmPerfNow() {
+    try {
+      if (global.performance && typeof global.performance.now === 'function') return global.performance.now()
+    } catch (e) {
+      /* ignore */
+    }
+    return Date.now()
+  }
+
+  function dmSyncClock(p) {
+    var vt = 0
+    var rate = 1
+    try {
+      vt = video !== null && isFinite(video.currentTime) ? Number(video.currentTime) : 0
+      rate = video !== null && isFinite(video.playbackRate) && video.playbackRate > 0 ? Number(video.playbackRate) : 1
+    } catch (e) {
+      vt = 0
+      rate = 1
+    }
+    dmClockT = vt
+    dmClockAt = p
+    dmClockRate = rate
+    dmClockReady = true
+  }
+
+  /**
+   * 用视频帧回调（requestVideoFrameCallback）对齐：每次有视频帧真正呈现时拿到它的 mediaTime，
+   * 之后用 performance.now 的真实耗时向下一帧插值 —— 和视频帧同步、不受 currentTime 更新频率影响。
+   */
+  function dmStartFrameClock() {
+    if (dmRvfcId || video === null || typeof video.requestVideoFrameCallback !== 'function') return
+    var onFrame = function (now, meta) {
+      dmRvfcId = 0
+      if (!dmAlive()) {
+        dmRvfcHas = false
+        return
+      }
+      var mt = meta && typeof meta.mediaTime === 'number' && isFinite(meta.mediaTime) ? Number(meta.mediaTime) : NaN
+      if (isFinite(mt)) {
+        dmRvfcT = mt
+        var p = dmPerfNow()
+        var pres =
+          meta && typeof meta.presentationTime === 'number' && isFinite(meta.presentationTime) && meta.presentationTime > 0
+            ? Number(meta.presentationTime)
+            : p
+        // 锚点必须是「这帧实际呈现的时间」(presentationTime)，而不是回调触发的时刻：
+        // 回调时刻比呈现晚 1~20ms 且每次都抖，拿它当锚会把这份抖动变成弹幕的跳步。
+        dmRvfcP = pres
+        dmRvfcTotal += 1
+        dmRvfcHas = true
+      }
+      try {
+        dmRvfcId = video.requestVideoFrameCallback(onFrame)
+      } catch (e) {
+        dmRvfcId = 0
+      }
+    }
+    try {
+      dmRvfcId = video.requestVideoFrameCallback(onFrame)
+    } catch (e) {
+      dmRvfcId = 0
+    }
+  }
+
+  /**
+   * 平滑的媒体时间（秒）：以 rAF 的真实经过时间推进，与 video.currentTime 小幅收敛。
+   * 这样即使 currentTime 是台阶式更新，弹幕依然逐帧匀速前进；seek 等大跳直接重新对齐。
+   */
+  function dmNow() {
+    var p = dmPerfNow()
+    var rate = 1
+    try {
+      rate = video !== null && isFinite(video.playbackRate) && video.playbackRate > 0 ? Number(video.playbackRate) : 1
+    } catch (e) {
+      rate = 1
+    }
+    // 首选：由视频帧回调驱动的时钟（精确到每一帧呈现的 mediaTime，再按真实耗时插值）
+    if (dmRvfcHas) return dmRvfcT + ((p - dmRvfcP) / 1000) * rate
+    // 兜底：没有 rVFC 时用 currentTime + rAF 耗时平滑推进
+    var vt = 0
+    try {
+      vt = video !== null && isFinite(video.currentTime) ? Number(video.currentTime) : 0
+    } catch (e) {
+      vt = 0
+    }
+    if (!dmClockReady || rate !== dmClockRate) {
+      dmSyncClock(p)
+      return vt
+    }
+    var elapsed = (p - dmClockAt) / 1000
+    if (!(elapsed >= 0)) elapsed = 0
+    var predicted = dmClockT + elapsed * dmClockRate
+    var diff = vt - predicted
+    if (Math.abs(diff) > 0.35) {
+      // 大跳：seek / 续播 / 卡顿后恢复 → 直接对齐
+      dmSyncClock(p)
+      return vt
+    }
+    if (diff !== 0) {
+      // 小偏差（台阶式 currentTime、时钟漂移）：把基准轻轻往真实值拉一点，逐帧平滑不跳步
+      dmClockT = predicted + diff * 0.12
+      dmClockAt = p
+    }
+    return dmClockT + ((p - dmClockAt) / 1000) * dmClockRate
+  }
+
   function startDmLoop() {
     if (dmRaf !== null) return
+    dmStartFrameClock()
     var loop = function () {
       dmRaf = null
       if (!dmAlive()) return
       if (!dmPlaybackActive()) {
-        // 视频未出画面（缓冲/暂停/换片）：清空并冻结，等真正开播再画。
-        if (dmCtx !== null && dmCanvas !== null) {
-          try {
-            dmCtx.clearRect(0, 0, dmCanvas.width, dmCanvas.height)
-          } catch (e) {
-            /* ignore */
+        // 暂停/缓冲：时钟作废，恢复播放时重新对齐到真实 currentTime
+        dmClockReady = false
+        dmRvfcHas = false
+        dmStepPrev = -1
+        dmDomPause()
+        // 暂停/缓冲：像官方一样把弹幕**定住**（保留最后一帧），不要清空。
+        // 只有暂停期间 seek 了很远才重排（否则恢复播放会从旧位置补一堆）。
+        var pt = 0
+        try {
+          pt = isFinite(video.currentTime) ? video.currentTime : 0
+        } catch (e) {
+          pt = 0
+        }
+        if (Math.abs(pt - dmLastTime) > 3) {
+          dmDomClear()
+          dmIndex = dmIndexFor(pt)
+          dmLastTime = pt
+          dmActive = []
+          if (dmCtx !== null && dmCanvas !== null) {
+            try {
+              dmCtx.clearRect(0, 0, dmCanvas.width, dmCanvas.height)
+            } catch (e) {
+              /* ignore */
+            }
           }
         }
-        dmActive = []
-        dmLastFrame = 0
-        var t = 0
-        try {
-          t = isFinite(video.currentTime) ? video.currentTime : 0
-        } catch (e) {
-          /* ignore */
-        }
-        // 暂停期间 seek 远了：重排索引，避免恢复播放时补一堆旧弹幕。
-        if (Math.abs(t - dmLastTime) > 3) dmIndex = dmIndexFor(t)
-        dmLastTime = t
       } else {
+        dmDomResume()
+        // 每帧都画（和官方一样 60fps）：文字已经预渲染成位图，每帧只是几十上百次 drawImage，
+        // 足够便宜。之前限到 30fps 反而明显没有官方顺滑。
         tickDanmaku()
         renderDanmaku()
+        // 记录每帧弹幕时钟的推进量（ms）：平滑时应≈帧间隔；跳变会体现在均值里（写进 hdDiag.dm.stepMs）
+        var ft = dmLastTime
+        if (dmStepPrev >= 0) {
+          var dtms = (ft - dmStepPrev) * 1000
+          if (dtms > 0 && dtms < 500) {
+            dmStepAcc += dtms
+            dmStepN += 1
+          }
+        }
+        dmStepPrev = ft
+      }
+      // 实测弹幕 rAF 帧率（每秒统计一次，写进 hdDiag.dm）
+      dmFpsFrames += 1
+      var fp = dmPerfNow()
+      if (!dmFpsAt) dmFpsAt = fp
+      else if (fp - dmFpsAt >= 1000) {
+        dmFps = Math.round((dmFpsFrames * 1000) / (fp - dmFpsAt))
+        dmStepMs = dmStepN ? Math.round((dmStepAcc / dmStepN) * 100) / 100 : 0
+        dmStepAcc = 0
+        dmStepN = 0
+        dmFpsFrames = 0
+        dmFpsAt = fp
       }
       dmRaf = global.requestAnimationFrame(loop)
     }
@@ -4804,10 +6216,12 @@
   }
 
   function tickDanmaku() {
-    var now = 0
-    try {
-      now = isFinite(video.currentTime) ? video.currentTime : 0
-    } catch (e) {
+    var now = dmNow()
+    // 发生了 seek：立刻按新位置重排（DOM 动画按时间轴推进，不重排会错位）
+    if (dmResync) {
+      dmResync = false
+      rewindDanmaku(now)
+      dmLastTime = now
       return
     }
     // 前后大幅跳变（seek / 换P / 重启续播）时退回到当前时间重排，别一堆旧弹幕扎堆。
@@ -4817,6 +6231,7 @@
   }
 
   function rewindDanmaku(now) {
+    dmDomClear()
     dmActive = []
     var i = 0
     while (i < dmList.length && dmList[i].t < now) i += 1
@@ -4832,15 +6247,281 @@
 
   function spawnDue(now) {
     var n = 0
+    // 同屏上限：只做内存/性能兜底。换用官方同款完整弹幕池后峰值同屏约 700 条（实测模拟），
+    // 上限设 1000 基本不会触发；之前 160/600 都曾在峰值时截断。
+    if (dmActive.length >= 1000) {
+      while (dmIndex < dmList.length && dmList[dmIndex].t <= now + 0.15) dmIndex += 1
+      return
+    }
     while (dmIndex < dmList.length && dmList[dmIndex].t <= now + 0.15) {
       var d = dmList[dmIndex]
       dmIndex += 1
-      if (d.t >= now - 0.15) {
-        spawnDm(d)
-        n += 1
-        if (n > 24) break // 一帧别爆发太多
+      // seek/恢复播放的错位由 rewindDanmaku 统一处理；这里不要再按「过期」丢掉，
+      // 否则掉帧一次就吞掉一批，画面上会出现一段一段的「弹幕墙 + 空白」。
+      spawnDm(d)
+      n += 1
+      if (n >= 30) break // 一帧别爆发太多
+    }
+  }
+
+  /**
+   * 弹幕文字位图缓存：把「文字 + 字号 + 颜色」渲染成一张小的离屏 canvas。
+   * 每帧只 drawImage，省掉整屏逐条 fillText/strokeText（中文字形排版+描边很贵）的开销；
+   * 同样的文字（「111」「黄毛」「哈哈」之类）重复出现时直接命中缓存。
+   */
+  function dmSpriteFor(text, size, color) {
+    var key = size + '|' + color + '|' + text
+    var hit = dmSprites.get(key)
+    if (hit) return hit
+    var oc = null
+    var g = null
+    try {
+      oc = doc.createElement('canvas')
+      g = oc && oc.getContext ? oc.getContext('2d') : null
+    } catch (e) {
+      g = null
+    }
+    if (!oc || !g) return null
+    var family = '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif'
+    var font = 'normal ' + size + 'px ' + family
+    g.font = font
+    var tw = 0
+    try {
+      tw = g.measureText(text).width
+    } catch (e2) {
+      tw = text.length * size * 0.62
+    }
+    var pad = 3
+    var cw = Math.max(1, Math.ceil(tw + pad * 2))
+    var ch = Math.max(1, Math.ceil(size * 1.3 + pad * 2))
+    oc.width = cw
+    oc.height = ch
+    g = oc.getContext('2d') || g
+    g.font = font
+    g.textBaseline = 'middle'
+    g.lineJoin = 'round'
+    g.lineWidth = Math.max(1, Math.round(size / 14))
+    g.strokeStyle = 'rgba(0,0,0,0.55)'
+    g.fillStyle = color
+    var cy = ch / 2
+    try {
+      g.strokeText(text, pad, cy)
+    } catch (e3) {
+      /* ignore */
+    }
+    g.fillText(text, pad, cy)
+    if (dmSprites.size >= 1500) dmSprites.clear()
+    var sprite = { canvas: oc, w: tw, h: ch, pad: pad }
+    dmSprites.set(key, sprite)
+    return sprite
+  }
+
+  // ── DOM 弹幕渲染（WAAPI）：对齐官方做法 ──
+  // 每条弹幕一个 <span>，只对 transform 做线性动画 → 动画交给合成器线程按显示刷新推进，
+  // 不依赖主线程每个 rAF 重算位置/整幅重绘；主线程只负责出场、清场和偶尔的漂移校正。
+  function dmDomRate() {
+    try {
+      if (video !== null && isFinite(video.playbackRate) && video.playbackRate > 0) return Number(video.playbackRate)
+    } catch (e) {
+      /* ignore */
+    }
+    return 1
+  }
+
+  function dmDomAttach(item, nowT) {
+    if (!dmDomMode || dmLayer === null) return
+    var W = dmW || (dmCanvas !== null ? dmCanvas.width : 0)
+    if (!(W > 0)) return
+    var span = null
+    try {
+      span = doc.createElement('span')
+    } catch (e) {
+      span = null
+    }
+    if (!span) return
+    span.className = item.fixed === true ? 'dsbili-dm dsbili-dm-fixed' : 'dsbili-dm'
+    span.textContent = item.text
+    if (span.style) {
+      span.style.color = item.color
+      span.style.fontSize = item.size + 'px'
+      span.style.lineHeight = item.size + 'px'
+      span.style.height = item.size + 'px'
+      span.style.top = Math.round((item.y - item.size / 2) * 10) / 10 + 'px'
+      span.style.willChange = 'transform'
+    }
+    item.node = span
+    if (item.fixed === true) {
+      // 顶部/底部固定弹幕：水平居中，不移动（4 秒后由 render 清掉）
+      try {
+        span.style.transform = 'translate3d(' + (W - (item.w || 0)) / 2 + 'px, 0px, 0px)'
+      } catch (e1) {
+        /* ignore */
+      }
+      try {
+        dmLayer.appendChild(span)
+      } catch (e2) {
+        /* ignore */
+      }
+      item.anim = null
+      return
+    }
+    item.duration = Math.max(1, ((W + (item.w || 0)) / item.speed) * 1000)
+    // 先挂进 DOM 再建动画：保证样式解析/首帧就位
+    try {
+      dmLayer.appendChild(span)
+    } catch (e4) {
+      /* ignore */
+    }
+    var anim = null
+    try {
+      anim = span.animate(
+        [
+          { transform: 'translate3d(' + W + 'px, 0px, 0px)' },
+          { transform: 'translate3d(' + -item.w + 'px, 0px, 0px)' },
+        ],
+        { duration: item.duration, easing: 'linear', fill: 'forwards' },
+      )
+    } catch (e3) {
+      anim = null
+    }
+    item.anim = anim
+    if (anim) {
+      try {
+        if (anim.finished && typeof anim.finished.catch === 'function') anim.finished.catch(noop)
+        anim.playbackRate = dmDomRate()
+        // 对齐到它「应该已经走了多久」：晚出场/掉帧后直接落在正确进度上
+        var elapsedMs = Math.max(0, (nowT - (item.spawnT || 0)) * 1000)
+        anim.currentTime = Math.min(item.duration, elapsedMs)
+      } catch (e5) {
+        /* ignore */
       }
     }
+  }
+
+  function dmDomDetach(item) {
+    if (!item) return
+    if (item.anim) {
+      try {
+        item.anim.cancel()
+      } catch (e) {
+        /* ignore */
+      }
+      item.anim = null
+    }
+    if (item.node) {
+      try {
+        if (item.node.parentNode) item.node.parentNode.removeChild(item.node)
+      } catch (e2) {
+        /* ignore */
+      }
+      item.node = null
+    }
+  }
+
+  /** 清空所有 DOM 弹幕节点（seek 重排 / 停用弹幕时）。 */
+  function dmDomClear() {
+    for (var i = 0; i < dmActive.length; i += 1) dmDomDetach(dmActive[i])
+    if (dmLayer !== null) {
+      try {
+        dmLayer.textContent = ''
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
+
+  function dmDomPause() {
+    if (!dmDomMode || dmDomPaused) return
+    dmDomPaused = true
+    for (var i = 0; i < dmActive.length; i += 1) {
+      var a = dmActive[i].anim
+      if (a) {
+        try {
+          a.pause()
+        } catch (e) {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  function dmDomResume() {
+    if (!dmDomMode || !dmDomPaused) return
+    dmDomPaused = false
+    var vt = dmNow()
+    for (var i = 0; i < dmActive.length; i += 1) {
+      var d = dmActive[i]
+      var a = d.anim
+      if (!a) continue
+      try {
+        a.playbackRate = dmDomRate()
+        a.currentTime = Math.max(0, Math.min(d.duration || 1e9, (vt - (d.spawnT || 0)) * 1000))
+        a.play()
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
+
+  /**
+   * 偶尔校正动画进度与媒体时钟的漂移：
+   * 平时只微调 playbackRate（±6%）把偏差慢慢拉回来，绝不直接改 currentTime ——
+   * 直接跳 currentTime 就是用户看到的「偶尔回退一下」。只有 seek/恢复这类 >0.8s 的大偏差才直接定位。
+   */
+  function dmDomSync(vt, force) {
+    var nowP = dmPerfNow()
+    if (!force && nowP - dmDomSyncAt < 400) return
+    dmDomSyncAt = nowP
+    var rate = dmDomRate()
+    for (var i = 0; i < dmActive.length; i += 1) {
+      var d = dmActive[i]
+      var a = d.anim
+      if (!a) continue
+      try {
+        var expect = Math.max(0, Math.min(d.duration || 1e9, (vt - (d.spawnT || 0)) * 1000))
+        var got = typeof a.currentTime === 'number' ? a.currentTime : expect
+        var diff = got - expect // >0：动画走在媒体时间前面（偏左）
+        if (force || Math.abs(diff) > 800) {
+          a.currentTime = expect
+          a.playbackRate = rate
+          continue
+        }
+        var want = rate
+        if (diff > 12) want = rate * 0.94
+        else if (diff < -12) want = rate * 1.06
+        if (Math.abs((a.playbackRate || 1) - want) > 0.0005) a.playbackRate = want
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
+
+  /** DOM 模式的每帧维护：只做「过期清理」，位置由合成器动画自己推。 */
+  function dmRenderDom() {
+    var w = dmW || (dmCanvas !== null ? dmCanvas.width : 0)
+    if (!(w > 0)) return
+    var vt = dmNow()
+    dmLastFrame = Date.now()
+    dmDomSync(vt, false)
+    var n = 0
+    for (var i = 0; i < dmActive.length; i += 1) {
+      var d = dmActive[i]
+      if (d.fixed === true) {
+        if (vt - (d.spawnT || 0) > 4) {
+          dmDomDetach(d)
+          continue
+        }
+      } else {
+        var x = w - (vt - (d.spawnT || 0)) * d.speed
+        if (x + (d.w || 0) < 0) {
+          dmDomDetach(d)
+          continue
+        }
+      }
+      dmActive[n] = d
+      n += 1
+    }
+    dmActive.length = n
   }
 
   function spawnDm(d) {
@@ -4852,59 +6533,135 @@
     if (!text) return
     var color = dmColorOf(d.color)
     var fontSize = dmFontPx(h)
+    // 预先渲染成小位图（带描边 / 颜色一起烘进去），渲染时只贴图
+    var sprite = dmSpriteFor(text, fontSize, color)
+    var textW = sprite ? sprite.w : text.length * fontSize * 0.62
     // 显示区域：只在上方 dmArea% 的画面里排弹幕（B站「显示区域」同义）。
     var bandH = Math.max(fontSize + 10, h * (num(st.dmArea, 100, 25, 100) / 100))
     // 顶栏(5)/底栏(6)：固定位置停留一小段；普通滚动(1/4)从右往左匀速。
     if (d.mode === 5 || d.mode === 6) {
-      var topY = d.mode === 5 ? fontSize + 6 : bandH - fontSize - 12
-      dmActive.push({ fixed: true, x: 6, y: topY, text: text, color: color, size: fontSize, born: Date.now() })
+      // 顶/底弹幕按「当前条数」往下/上错行，别全部叠在同一行
+      var isTop = d.mode === 5
+      var stacked = 0
+      for (var fi = 0; fi < dmActive.length; fi += 1) {
+        if (dmActive[fi].fixed === true && dmActive[fi].fixedTop === isTop) stacked += 1
+      }
+      var line = fontSize + 6
+      var topY = isTop ? 6 + fontSize / 2 + stacked * line : bandH - 6 - fontSize / 2 - stacked * line
+      if (isTop && topY > bandH * 0.5) return
+      if (!isTop && topY < bandH * 0.5) return
+      var fixedItem = {
+        fixed: true,
+        fixedTop: isTop,
+        y: topY,
+        w: textW,
+        text: text,
+        color: color,
+        size: fontSize,
+        sprite: sprite,
+        // 固定弹幕按视频时间计 4 秒（暂停时定住，恢复后接着计时）
+        spawnT: Number(d.t) || 0,
+      }
+      dmActive.push(fixedItem)
+      if (dmDomMode) dmDomAttach(fixedItem, dmNow())
       return
     }
     var laneCount = Math.max(1, Math.floor((bandH - 20) / (fontSize + 8)))
-    var lane = (dmLaneSeed = (dmLaneSeed + 1) % laneCount)
+    var vtNow = dmNow()
+    // 选一条「上一条已经完全进入画面、右侧留出空隙」的 lane；全占满就丢弃。
+    // 之前是纯 round-robin：同一时刻一堆弹幕全从右边缘同一 x 出发，
+    // 叠成竖墙一样的两列（左一列右一列、中间空的），这也是「看着不自然」的来源。
+    var lane = -1
+    // 随机起点：固定顺序会让弹幕总往同几条轨道挤，出现规则的「斜向条纹」
+    var laneStart = Math.floor(Math.random() * laneCount)
+    for (var li = 0; li < laneCount; li += 1) {
+      var cand = (laneStart + li) % laneCount
+      var laneBusy = false
+      for (var ai = 0; ai < dmActive.length; ai += 1) {
+        var ad = dmActive[ai]
+        if (ad.fixed === true || ad.lane !== cand) continue
+        var adX = w - (vtNow - (ad.spawnT || 0)) * ad.speed
+        if (adX + (ad.w || 0) + 4 > w) {
+          laneBusy = true
+          break
+        }
+      }
+      if (!laneBusy) {
+        lane = cand
+        break
+      }
+    }
+    if (lane < 0) return
     var speedFactor = num(st.dmSpeed, 100, 40, 250) / 100
-    dmActive.push({
+    var rollItem = {
       x: w,
+      lane: lane,
       y: 8 + lane * (fontSize + 8) + fontSize / 2,
-      speed: Math.max(40, (w / 8) * speedFactor),
+      // 速度保持一致（官方也是这样）。之前加了 ±10% 抖动，同一轨里快的会追上慢的，
+      // 整屏弹幕会拉成一条条斜线、中间空一片——就是「斜着空出来」的来源。
+      // 横穿约 9s（官方大约 8~10s）：太快的画同一时刻屏上条数会明显变少
+      speed: Math.max(40, (w / 9) * speedFactor),
+      // 该弹幕「应当从右边出场」的视频时间：位置由它和当前播放时间直接算，
+      // 掉帧时补到正确位置（不会成批堆在右边缘再斜着扫过去）。
+      spawnT: Number(d.t) || 0,
+      w: textW,
       text: text,
       color: color,
       size: fontSize,
-    })
+      sprite: sprite,
+    }
+    dmActive.push(rollItem)
+    if (dmDomMode) dmDomAttach(rollItem, vtNow)
   }
 
   function renderDanmaku() {
+    if (dmDomMode && dmLayer !== null) {
+      dmRenderDom()
+      return
+    }
     if (dmCtx === null || dmCanvas === null) return
     var w = dmCanvas.width
     var h = dmCanvas.height
-    dmCtx.clearRect(0, 0, w, h)
-    var now = Date.now()
-    var dt = (now - (dmLastFrame || now)) / 1000
-    dmLastFrame = now
-    if (!(dt >= 0)) dt = 0
-    if (dt > 0.05) dt = 0.05
-    dmCtx.textBaseline = 'middle'
-    dmCtx.shadowColor = 'rgba(0,0,0,0.75)'
-    dmCtx.shadowBlur = 4
-    var next = []
+    var ctx = dmCtx
+    ctx.clearRect(0, 0, w, h)
+    // 平滑媒体时钟（rAF 推进 + 向 currentTime 收敛）：逐帧匀速前进，不再跟着台阶式 currentTime 跳步
+    var vt = dmNow()
+    dmLastFrame = Date.now()
+    // 原地压缩数组（避免每帧 new Array 产生 GC 尖峰）
+    var n = 0
     for (var i = 0; i < dmActive.length; i += 1) {
       var d = dmActive[i]
-      if (d.fixed) {
-        if (now - d.born > 4000) continue
+      var x
+      if (d.fixed === true) {
+        // 固定弹幕停留 4 秒（按视频时间算）
+        if (vt - (d.spawnT || 0) > 4) continue
+        // 顶部/底部固定弹幕：官方是水平居中的
+        x = (w - (d.w || 0)) / 2
       } else {
-        d.x -= d.speed * dt
-        dmCtx.font = '600 ' + d.size + 'px sans-serif'
-        var textW = dmCtx.measureText(d.text).width
-        if (d.x + textW < 0) continue
+        // 位置直接由「当前视频时间 − 应出场时间」算出：匀速、和视频帧对齐，不靠逐帧累加
+        x = w - (vt - (d.spawnT || 0)) * d.speed
+        if (x + (d.w || 0) < 0) continue
       }
-      dmCtx.font = '600 ' + d.size + 'px sans-serif'
-      dmCtx.fillStyle = d.color
-      dmCtx.fillText(d.text, d.fixed ? 6 : d.x, d.y)
-      next.push(d)
+      var sp = d.sprite
+      if (sp) {
+        // 预渲染位图 1:1 贴上：每帧不再切字体 / 排版 / 描边
+        ctx.drawImage(sp.canvas, x - sp.pad, d.y - sp.h / 2)
+      } else {
+        // 没有离屏 canvas 可用时的兜底：直接画文字
+        ctx.textBaseline = 'middle'
+        ctx.lineJoin = 'round'
+        ctx.lineWidth = Math.max(1, Math.round((d.size || 16) / 14))
+        ctx.strokeStyle = 'rgba(0,0,0,0.55)'
+        ctx.font = 'normal ' + d.size + 'px sans-serif'
+        ctx.strokeText(d.text, x, d.y)
+        ctx.fillStyle = d.color
+        ctx.fillText(d.text, x, d.y)
+      }
+      dmActive[n] = d
+      n += 1
     }
-    dmActive = next
+    dmActive.length = n
   }
-
   function toggleDanmaku() {
     st.dm = !st.dm
     if (st.dm) {
@@ -4934,6 +6691,114 @@
     persist()
   }
 
+  /** 底部 Mini Player：非播放页显示当前媒体，播放/暂停 + 点标题回播放页。 */
+  function buildMiniPlayer(parent) {
+    miniPlayerEl = el('div', 'dsbili-miniplayer')
+    miniPlayerEl.id = 'dsbili-miniplayer'
+    miniPlayerEl.setAttribute('data-show', '0')
+    miniToggleBtn = el('button', 'dsbili-miniplay', '▶')
+    miniToggleBtn.setAttribute('title', '播放 / 暂停')
+    miniToggleBtn.addEventListener('click', function () {
+      togglePlay()
+    })
+    var info = el('div', 'dsbili-miniinfo')
+    miniTitleEl = el('div', 'dsbili-minititle', '未播放')
+    miniTimeEl = el('div', 'dsbili-minitime', '--:-- / --:--')
+    info.appendChild(miniTitleEl)
+    info.appendChild(miniTimeEl)
+    info.addEventListener('click', function () {
+      if (panelSetTab) panelSetTab('play')
+    })
+    var openBtn = el('button', 'dsbili-miniopen', '播放页')
+    openBtn.setAttribute('title', '回到播放页查看完整控制')
+    openBtn.addEventListener('click', function () {
+      if (panelSetTab) panelSetTab('play')
+    })
+    miniPlayerEl.appendChild(miniToggleBtn)
+    miniPlayerEl.appendChild(info)
+    miniPlayerEl.appendChild(openBtn)
+    parent.appendChild(miniPlayerEl)
+  }
+
+  function updateMiniPlayer() {
+    if (miniPlayerEl === null) return
+    var show = !!(st.current && st.tab !== 'play')
+    miniPlayerEl.setAttribute('data-show', show ? '1' : '0')
+    if (!show) return
+    if (miniToggleBtn !== null) miniToggleBtn.textContent = st.playing ? '⏸' : '▶'
+    if (miniTitleEl !== null) {
+      var title = st.current.title || '未播放'
+      if (st.current.pgc) {
+        if (st.current.section) title += ' · ' + (st.current.sectionTitle || '预告') + ' ' + (st.current.epLabel || '')
+        else title += ' · ' + (st.current.epLabel || '第' + (st.current.epIndex || st.pid) + '话')
+        if (st.current.trial) title += '（试看）'
+      }
+      miniTitleEl.textContent = title
+    }
+    if (miniTimeEl !== null) {
+      var cur = 0
+      try {
+        if (video !== null && isFinite(video.currentTime)) cur = video.currentTime
+      } catch (e) {
+        /* ignore */
+      }
+      var dur = Number(st.duration) || 0
+      miniTimeEl.textContent = formatTime(cur) + ' / ' + (dur > 0 ? formatTime(dur) : '--:--')
+    }
+  }
+
+  function defaultPanelSize() {
+    var vw = Number(global.innerWidth) || 1280
+    var vh = Number(global.innerHeight) || 800
+    return {
+      w: Math.max(340, Math.min(420, vw - 24)),
+      h: Math.max(420, Math.min(Math.round(vh * 0.86), 820)),
+    }
+  }
+
+  /** 应用面板宽高（拖右下角缩放/重启恢复），并夹进视口。 */
+  function applyPanelSize(size) {
+    if (panel === null) return
+    var d = defaultPanelSize()
+    var w = isObj(size) ? Number(size.w) : 0
+    var h = isObj(size) ? Number(size.h) : 0
+    if (!(w > 0)) w = d.w
+    if (!(h > 0)) h = d.h
+    var vw = Number(global.innerWidth) || 1280
+    var vh = Number(global.innerHeight) || 800
+    w = Math.max(320, Math.min(w, vw - 24))
+    h = Math.max(380, Math.min(h, vh - 24))
+    st.panelSize = { w: Math.round(w), h: Math.round(h) }
+    try {
+      panel.style.width = Math.round(w) + 'px'
+      panel.style.height = Math.round(h) + 'px'
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  function resetPanelSize() {
+    st.panelSize = null
+    applyPanelSize(null)
+    persist()
+  }
+
+  /** 缩放时用 rAF 合并 pointermove，避免每个鼠标事件都触发两次布局。 */
+  function schedulePanelResize(left, top, w, h) {
+    pendingResize = { left: left, top: top, w: w, h: h }
+    if (resizeRaf) return
+    var flush = function () {
+      resizeRaf = 0
+      var p = pendingResize
+      if (!p) return
+      pendingResize = null
+      applyPanelSize({ w: p.w, h: p.h })
+      applyPanelPos({ left: p.left, top: p.top }, { w: p.w, h: p.h })
+    }
+    if (typeof global.requestAnimationFrame === 'function') resizeRaf = global.requestAnimationFrame(flush)
+    else resizeRaf = global.setTimeout(flush, 16)
+  }
+
   function buildUI() {
     if (!doc.body) return false
 
@@ -4955,10 +6820,11 @@
       togglePlay()
     })
     var miniNext = el('button', 'dsbili-mini-btn', '⏭')
+    miniNextBtn = miniNext
     miniNext.setAttribute('title', '下一支')
     miniNext.addEventListener('click', function (ev) {
       if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation()
-      next()
+      nextNav()
     })
     var miniGear = el('button', 'dsbili-mini-btn', '⚙')
     miniGear.setAttribute('title', '打开设置面板')
@@ -5044,19 +6910,25 @@
     panel.setAttribute('aria-label', 'B 站背景控制')
 
     var head = el('div', 'dsbili-head')
-    var title = el('div', 'dsbili-title', 'B 站背景')
+    var headTitle = el('div', 'dsbili-head-title')
+    headTitle.appendChild(el('span', 'dsbili-head-logo', '📺'))
+    headTitle.appendChild(el('div', 'dsbili-title', 'B 站背景'))
+    accountEl = el('div', 'dsbili-account dsbili-head-account')
+    accountEl.id = 'dsbili-account'
     var close = el('div', 'dsbili-close', '✕')
     close.addEventListener('click', closePanel)
-    head.appendChild(title)
+    head.appendChild(headTitle)
+    head.appendChild(accountEl)
     head.appendChild(close)
     panel.appendChild(head)
+    renderAccount()
 
     // ── 标题栏拖动：把设置面板拖到任意位置（关闭按钮除外），位置会记住 ──
     var panelDrag = null
     head.addEventListener('pointerdown', function (ev) {
       if (ev && typeof ev.button === 'number' && ev.button !== 0) return
       var target = ev && ev.target
-      if (target && typeof target.closest === 'function' && target.closest('.dsbili-close')) return
+      if (target && typeof target.closest === 'function' && target.closest('.dsbili-close, .dsbili-account-login, .dsbili-account-logout, .dsbili-account-avatar')) return
       var rect = typeof panel.getBoundingClientRect === 'function' ? panel.getBoundingClientRect() : { left: 0, top: 0 }
       panelDrag = { sx: ev ? ev.clientX : 0, sy: ev ? ev.clientY : 0, ox: rect.left, oy: rect.top, moved: false }
       try {
@@ -5076,8 +6948,9 @@
       var h = panel.offsetHeight || 320
       var maxLeft = Math.max(0, (global.innerWidth || 0) - w)
       var maxTop = Math.max(0, (global.innerHeight || 0) - Math.min(h, 120))
+      var minTop = Math.min(36, maxTop)
       var left = Math.max(0, Math.min(maxLeft, panelDrag.ox + dx))
-      var top = Math.max(0, Math.min(maxTop, panelDrag.oy + dy))
+      var top = Math.max(minTop, Math.min(maxTop, panelDrag.oy + dy))
       panel.style.left = Math.round(left) + 'px'
       panel.style.top = Math.round(top) + 'px'
       panel.style.right = 'auto'
@@ -5097,42 +6970,61 @@
     head.addEventListener('pointerup', endPanelDrag)
     head.addEventListener('pointercancel', endPanelDrag)
 
-    // 顶部常驻区：账号 + 视频详情（不随标签页切换，始终可见）
-    // 扫码登录浮层（绝对定位覆盖面板，不占顶部高度）
+    // 扫码登录浮层（绝对定位覆盖面板，不占内容高度）
     qrOverlay = el('div', 'dsbili-qr-overlay')
     qrOverlay.id = 'dsbili-qr-overlay'
     panel.appendChild(qrOverlay)
 
-    var topArea = el('div', 'dsbili-top')
-    panel.appendChild(topArea)
-
-    // ── 标签页：「播放 / 列表 / 下载 / 设置」（账号与视频详情常驻顶部，不占标签页） ──
+    // ── App Shell：左侧导航 + 右侧内容 + 固定底部 Mini Player/状态 ──
+    // 内部 id 仍用 queue（兼容旧状态），对外显示为「发现」。
     var TAB_DEFS = [
-      { id: 'play', label: '播放' },
-      { id: 'queue', label: '列表' },
-      { id: 'download', label: '下载' },
-      { id: 'settings', label: '设置' },
+      { id: 'play', label: '播放', icon: '▶' },
+      { id: 'queue', label: '发现', icon: '🧭' },
+      { id: 'download', label: '下载', icon: '⬇' },
+      { id: 'settings', label: '设置', icon: '⚙' },
     ]
-    var tabsBar = el('div', 'dsbili-tabs')
-    tabsBar.setAttribute('role', 'tablist')
+    var shell = el('div', 'dsbili-shell')
+    var nav = el('div', 'dsbili-nav')
+    navEl = nav
+    nav.setAttribute('role', 'tablist')
+    var mainCol = el('div', 'dsbili-main')
+    shell.appendChild(nav)
+    shell.appendChild(mainCol)
+    panel.appendChild(shell)
+
     var tabButtons = {}
     var panes = {}
     for (var ti = 0; ti < TAB_DEFS.length; ti += 1) {
       ;(function (def) {
-        var btn = el('button', 'dsbili-tab', def.label)
+        var btn = el('button', 'dsbili-navbtn')
         btn.setAttribute('data-tab', def.id)
         btn.setAttribute('role', 'tab')
+        btn.setAttribute('title', def.label)
+        btn.appendChild(el('span', 'dsbili-navicon', def.icon))
+        btn.appendChild(el('span', 'dsbili-navlabel', def.label))
         btn.addEventListener('click', function () {
           setTab(def.id)
         })
-        tabsBar.appendChild(btn)
+        nav.appendChild(btn)
         tabButtons[def.id] = btn
       })(TAB_DEFS[ti])
     }
-    panel.appendChild(tabsBar)
+
+    // 底部「收起 / 展开」按钮：收起后导航只留小图标，展开恢复图标+文字。
+    navToggleEl = el('button', 'dsbili-navtoggle')
+    navToggleEl.id = 'dsbili-nav-toggle'
+    navToggleEl.setAttribute('type', 'button')
+    navToggleEl.setAttribute('aria-label', '收起侧边栏')
+    navToggleEl.setAttribute('aria-expanded', 'true')
+    navToggleEl.setAttribute('title', '收起侧边栏')
+    navToggleEl.addEventListener('click', function () {
+      toggleNavCollapsed()
+    })
+    nav.appendChild(navToggleEl)
+    applyNavCollapsed()
 
     var bodyEl = el('div', 'dsbili-body')
-    panel.appendChild(bodyEl)
+    mainCol.appendChild(bodyEl)
     for (var pi = 0; pi < TAB_DEFS.length; pi += 1) {
       var paneEl = el('div', 'dsbili-pane')
       paneEl.setAttribute('data-tab', TAB_DEFS[pi].id)
@@ -5143,9 +7035,133 @@
       return panes[id] || panes.play
     }
 
-    // 底部固定区（状态 + 设置/说明）：不随标签页滚动，随时可见。
+    // 设置页分组：每组一个带标题/说明的卡片，组间留白，避免所有选项堆成一列不好找
+    function settingsSection(id, title, hint) {
+      var sec = el('section', 'dsbili-settings-section')
+      sec.id = id
+      var head = el('div', 'dsbili-settings-section-head')
+      head.appendChild(el('span', 'dsbili-settings-section-title', title))
+      if (hint) head.appendChild(el('span', 'dsbili-settings-section-hint', hint))
+      sec.appendChild(head)
+      pane('settings').appendChild(sec)
+      return sec
+    }
+    var secLook = settingsSection('dsbili-settings-look', '外观', '显示方式、透明度、蒙版')
+    var secPlay = settingsSection('dsbili-settings-play', '播放', '跳过片头片尾、弹幕')
+    var secActions = settingsSection('dsbili-settings-actions', '快捷操作', '专注、清屏、静音墙纸')
+    var secAbout = settingsSection('dsbili-settings-about', '插件信息', 'v' + str(cfg.version))
+
+    // 底部固定区（Mini Player + 状态 + 说明）：不随视图滚动。
     var footWrap = el('div', 'dsbili-footer')
     panel.appendChild(footWrap)
+    buildMiniPlayer(footWrap)
+
+    // 面板八向缩放手柄：四边 + 四角都能拖，右下角保留可见握把。
+    var resizeDirs = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']
+    var sizeDrag = null
+    for (var rdi = 0; rdi < resizeDirs.length; rdi += 1) {
+      ;(function (dir) {
+        var handle = el('div', 'dsbili-resize dsbili-resize-' + dir)
+        handle.setAttribute('data-dir', dir)
+        handle.setAttribute('title', '拖动调整面板大小（双击标题栏恢复默认）')
+        panel.appendChild(handle)
+        if (dir === 'se') resizeHandle = handle
+        handle.addEventListener('pointerdown', function (ev) {
+          if (ev && typeof ev.button === 'number' && ev.button !== 0) return
+          if (ev && ev.preventDefault) ev.preventDefault()
+          var rect = panel.getBoundingClientRect ? panel.getBoundingClientRect() : null
+          sizeDrag = {
+            sx: ev ? ev.clientX : 0,
+            sy: ev ? ev.clientY : 0,
+            left: rect ? rect.left : 0,
+            top: rect ? rect.top : 0,
+            w: panel.offsetWidth || (rect && rect.width) || 420,
+            h: panel.offsetHeight || (rect && rect.height) || 600,
+            dir: dir,
+            handle: handle,
+          }
+          resizeFrameStats = { n: 0, slow: 0, last: 0 }
+          panel.removeAttribute('data-resizing-lite')
+          ;(function watchResizeFrames() {
+            var stats = resizeFrameStats
+            var tick = function (t) {
+              if (resizeFrameStats !== stats) return
+              if (stats.last > 0) {
+                var dt = t - stats.last
+                stats.n += 1
+                if (dt > 28) stats.slow += 1
+                if (stats.n >= 8 && stats.slow / stats.n > 0.35) {
+                  panel.setAttribute('data-resizing-lite', '1')
+                }
+              }
+              stats.last = t
+              if (typeof global.requestAnimationFrame === 'function') global.requestAnimationFrame(tick)
+            }
+            if (typeof global.requestAnimationFrame === 'function') global.requestAnimationFrame(tick)
+          })()
+          try {
+            if (handle.setPointerCapture) handle.setPointerCapture(ev.pointerId)
+          } catch (e) {
+            /* ignore */
+          }
+          panel.setAttribute('data-resizing', '1')
+        })
+        handle.addEventListener('pointermove', function (ev) {
+          if (sizeDrag === null || !ev || sizeDrag.handle !== handle) return
+          var dx = ev.clientX - sizeDrag.sx
+          var dy = ev.clientY - sizeDrag.sy
+          var left = sizeDrag.left
+          var top = sizeDrag.top
+          var w = sizeDrag.w
+          var h = sizeDrag.h
+          if (dir.indexOf('e') >= 0) w = sizeDrag.w + dx
+          if (dir.indexOf('w') >= 0) {
+            w = sizeDrag.w - dx
+            left = sizeDrag.left + dx
+          }
+          if (dir.indexOf('s') >= 0) h = sizeDrag.h + dy
+          if (dir.indexOf('n') >= 0) {
+            h = sizeDrag.h - dy
+            top = sizeDrag.top + dy
+          }
+          var vw = Number(global.innerWidth) || 1280
+          var vh = Number(global.innerHeight) || 800
+          w = Math.max(320, Math.min(w, vw - 24))
+          h = Math.max(380, Math.min(h, vh - 24))
+          if (dir.indexOf('w') >= 0) left = sizeDrag.left + (sizeDrag.w - w)
+          if (dir.indexOf('n') >= 0) top = sizeDrag.top + (sizeDrag.h - h)
+          left = Math.max(0, Math.min(left, vw - w))
+          top = Math.max(36, Math.min(top, vh - h))
+          schedulePanelResize(left, top, w, h)
+        })
+        function endSizeDrag(ev) {
+          if (sizeDrag === null || sizeDrag.handle !== handle) return
+          sizeDrag = null
+          try {
+            if (handle.releasePointerCapture && ev) handle.releasePointerCapture(ev.pointerId)
+          } catch (e) {
+            /* ignore */
+          }
+          panel.removeAttribute('data-resizing')
+          panel.removeAttribute('data-resizing-lite')
+          resizeFrameStats = null
+          if (pendingResize) {
+            var last = pendingResize
+            pendingResize = null
+            applyPanelSize({ w: last.w, h: last.h })
+            applyPanelPos({ left: last.left, top: last.top }, { w: last.w, h: last.h })
+          }
+          if (st.panelPos) applyPanelPos(st.panelPos, st.panelSize)
+          persist()
+        }
+        handle.addEventListener('pointerup', endSizeDrag)
+        handle.addEventListener('pointercancel', endSizeDrag)
+      })(resizeDirs[rdi])
+    }
+    head.addEventListener('dblclick', function () {
+      resetPanelSize()
+    })
+    applyPanelSize(st.panelSize)
 
     /** 切换标签页。 */
     function setTab(id) {
@@ -5168,26 +7184,17 @@
     inputEl.type = 'text'
     inputEl.placeholder = '输入 BV 号 / 视频链接 / 番剧 ep、ss、md 链接'
     inputEl.addEventListener('keydown', function (ev) {
-      if (ev && ev.key === 'Enter') loadAndPlay(inputEl.value, { pid: 1 })
+      if (ev && ev.key === 'Enter') loadAndPlay(inputEl.value, { pid: 1, manual: true })
     })
     var goBtn = el('button', 'dsbili-btn', '播放')
     goBtn.addEventListener('click', function () {
-      loadAndPlay(inputEl.value, { pid: 1 })
+      loadAndPlay(inputEl.value, { pid: 1, manual: true })
     })
     inputRow.appendChild(inputEl)
     inputRow.appendChild(goBtn)
     pane('play').appendChild(inputRow)
 
-    // 账号（常驻顶部，紧凑一行；二维码登录在浮层里展开，不撑高顶部）
-    accountEl = el('div', 'dsbili-account')
-    accountEl.id = 'dsbili-account'
-    topArea.appendChild(accountEl)
-    renderAccount()
-
-    // 分隔线：把「账号」和「视频信息」明确分开（两者权重不同，不要挨成一片）
-    topArea.appendChild(el('div', 'dsbili-top-sep'))
-
-    // 当前视频详情（独立卡片，常驻顶部）：可点击，在系统浏览器打开该视频
+    // 当前媒体卡（播放页顶部；其它页只在底部 Mini Player 显示当前媒体）
     var now = el('div', 'dsbili-now dsbili-now-top')
     nowLabelEl = el('div', 'dsbili-now-label', '未播放')
     titleEl = el('div', 'dsbili-now-title', '未播放')
@@ -5199,17 +7206,40 @@
     now.addEventListener('click', function () {
       openCurrentVideo()
     })
-    topArea.appendChild(now)
+    pane('play').appendChild(now)
 
-    // 分P选择器：常驻视频信息下方（顶部区域，不随标签页滚动），多 P 视频展现。
+    // 选集：播放页内折叠区（不再常驻顶部，展开才占空间）。
+    episodeBox = el('div', 'dsbili-episode-box')
+    episodeBox.setAttribute('data-open', st.episodeOpen === false ? '0' : '1')
+    episodeBox.setAttribute('hidden', '')
+    var epHead = el('button', 'dsbili-episode-head')
+    epHead.id = 'dsbili-episode-head'
+    episodeSummaryEl = el('span', 'dsbili-episode-summary', '选集')
+    epHead.appendChild(episodeSummaryEl)
+    epHead.appendChild(el('span', 'dsbili-episode-arrow', '▾'))
+    epHead.addEventListener('click', function () {
+      st.episodeOpen = st.episodeOpen === false
+      applyEpisodeOpen()
+      persist()
+    })
+    episodeBox.appendChild(epHead)
     pageWrap = el('div', 'dsbili-pages')
     pageWrap.setAttribute('hidden', '')
-    topArea.appendChild(pageWrap)
-
-    // 预告/花絮/PV：独立一行（按 season.section 分组），不占正片集号、也不参与自动续播。
-    sectionWrap = el('div', 'dsbili-pages dsbili-sections')
+    episodeBox.appendChild(pageWrap)
+    // 选集/合集/预告花絮：同级横向菜单，同一时间只展开一个。
+    sectionWrap = el('div', 'dsbili-pages dsbili-sections dsbili-episode-tabs')
     sectionWrap.setAttribute('hidden', '')
-    topArea.appendChild(sectionWrap)
+    episodeBox.insertBefore(sectionWrap, pageWrap)
+    // 鼠标悬停在选集标签上时，滚轮直接横向滚动标签（否则会滚面板/内容）。
+    bindHorizontalWheel(sectionWrap)
+    episodePagerEl = el('div', 'dsbili-episode-pager')
+    episodePagerEl.setAttribute('hidden', '')
+    episodeBox.appendChild(episodePagerEl)
+    // UP 主合集/播放列表（单个视频也能有 60 集合集）。
+    collectionWrap = el('div', 'dsbili-pages dsbili-collection')
+    collectionWrap.setAttribute('hidden', '')
+    episodeBox.appendChild(collectionWrap)
+    applyEpisodeOpen()
 
     // 进度条（可拖动 + 缓冲进度分层）。
     // 缓冲层画在滑轨底下（分段 span，一段 buffered 一个 span）：哪里没缓冲（空洞）一眼可见，
@@ -5219,11 +7249,16 @@
     progHead.appendChild(el('span', null, '进度'))
     progressTime = el('span', 'dsbili-valued', '0:00 / 0:00')
     progHead.appendChild(progressTime)
+    // 实时帧率（每秒更新）：卡顿时能直接看到是不是解码/渲染掉帧
+    fpsEl = el('span', 'dsbili-valued dsbili-fps', '')
+    progHead.appendChild(fpsEl)
     var progressWrap = el('div', 'dsbili-progress')
     progressPlayed = el('div', 'dsbili-played') // 已播放填充(数据已被配额回收,纯视觉)
     progressWrap.appendChild(progressPlayed)
     progressBuffered = el('div', 'dsbili-buffered')
     progressWrap.appendChild(progressBuffered)
+    progressSkipMarks = el('div', 'dsbili-skipmarks')
+    progressWrap.appendChild(progressSkipMarks)
     progressThumb = el('div', 'dsbili-thumb')
     progressWrap.appendChild(progressThumb)
     progressRange = el('input', 'dsbili-range')
@@ -5351,18 +7386,31 @@
     hdRow.appendChild(hdHead)
     hdRow.appendChild(hdBtn)
     qualityWrap = el('div', 'dsbili-hd-quality')
+    // 画质按钮多到一行放不下时横向滚动，悬停滚轮同样可滚。
+    bindHorizontalWheel(qualityWrap)
     pane('play').appendChild(hdRow)
     pane('play').appendChild(qualityWrap)
 
-    // 弹幕开关（播放标签页，紧挨清晰度区域）。
+    // 弹幕 / 列表连播 / 单曲循环同一行（都属于播放开关）。
     var dmRow = el('div', 'dsbili-btnrow')
     dmBtn = el('button', 'dsbili-btn', '💬 弹幕')
     dmBtn.id = 'dsbili-dm-btn'
     dmBtn.setAttribute('title', '在视频上渲染滚动弹幕（随播放进度滚动，可随时开关）')
     dmBtn.setAttribute('data-on', st.dm ? '1' : '0')
     dmBtn.addEventListener('click', toggleDanmaku)
+    carouselBtn = el('button', 'dsbili-btn', '🔁 列表连播')
+    carouselBtn.setAttribute('title', '放完当前视频自动播列表下一支（与「单曲循环」互斥）')
+    carouselBtn.addEventListener('click', toggleCarousel)
+    loopBtn = el('button', 'dsbili-btn', '🔂 单曲循环')
+    loopBtn.id = 'dsbili-loop-btn'
+    loopBtn.setAttribute('title', '当前视频放完从头再播（与「列表连播」互斥）')
+    loopBtn.addEventListener('click', toggleLoop)
     dmRow.appendChild(dmBtn)
+    dmRow.appendChild(carouselBtn)
+    dmRow.appendChild(loopBtn)
     pane('play').appendChild(dmRow)
+    // 选集折叠区放在播放控制之后：默认收起状态只占一行摘要。
+    pane('play').appendChild(episodeBox)
     syncQuality()
 
     // 下载当前视频：宿主有 download 路由才可用，否则按钮禁用（清晰回退）。
@@ -5478,9 +7526,9 @@
     playBtn = el('button', 'dsbili-btn', '▶ 播放')
     playBtn.addEventListener('click', togglePlay)
     prevBtn = el('button', 'dsbili-btn', '⏮ 上一支')
-    prevBtn.addEventListener('click', prev)
+    prevBtn.addEventListener('click', prevNav)
     nextBtn = el('button', 'dsbili-btn', '⏭ 下一支')
-    nextBtn.addEventListener('click', next)
+    nextBtn.addEventListener('click', nextNav)
     row1.appendChild(playBtn)
     row1.appendChild(prevBtn)
     row1.appendChild(nextBtn)
@@ -5504,7 +7552,7 @@
       persist()
     })
     rowFit.appendChild(bgBtn)
-    pane('settings').appendChild(rowFit)
+    secLook.appendChild(rowFit)
 
     // 专注隐藏 + 清屏（原来清屏只在悬浮胶囊上有）
     var focusRow = el('div', 'dsbili-btnrow')
@@ -5521,7 +7569,7 @@
     wallpaperBtn.setAttribute('data-on', st.wallpaper ? '1' : '0')
     wallpaperBtn.addEventListener('click', toggleWallpaper)
     focusRow.appendChild(wallpaperBtn)
-    pane('settings').appendChild(focusRow)
+    secActions.appendChild(focusRow)
 
     // 倍速
     var rateRow = el('div', 'dsbili-row')
@@ -5529,75 +7577,86 @@
     rateHead.appendChild(el('span', null, '倍速'))
     rateVal = el('span', 'dsbili-valued', String(st.rate) + 'x')
     rateHead.appendChild(rateVal)
-    var rateBtns = el('div', 'dsbili-btnrow')
+    var rateTicks = el('div', 'dsbili-rate-ticks')
     var rateOptions = [0.5, 0.75, 1, 1.25, 1.5, 2]
     rateButtons = []
     for (var ri = 0; ri < rateOptions.length; ri += 1) {
       ;(function (rate) {
-        var rateBtn = el('button', 'dsbili-btn dsbili-rate-btn', String(rate) + 'x')
-        rateBtn.setAttribute('data-rate', String(rate))
-        rateBtn.addEventListener('click', function () {
+        var tick = el('span', 'dsbili-rate-tick', String(rate) + 'x')
+        tick.setAttribute('data-rate', String(rate))
+        // 刻度按数值比例定位（不是等距）：0.5→0%，2→100%，1x 才能在滑块正上方。
+        tick.style.left = ((rate - 0.5) / (2 - 0.5)) * 100 + '%'
+        if (rate === 0.5) tick.setAttribute('data-edge', 'first')
+        else if (rate === 2) tick.setAttribute('data-edge', 'last')
+        tick.addEventListener('click', function () {
           setRate(rate)
         })
-        rateBtns.appendChild(rateBtn)
-        rateButtons.push(rateBtn)
+        rateTicks.appendChild(tick)
+        rateButtons.push(tick)
       })(rateOptions[ri])
     }
+    rateRange = el('input', 'dsbili-range dsbili-rate-range')
+    rateRange.type = 'range'
+    rateRange.min = '0.5'
+    rateRange.max = '2'
+    rateRange.step = '0.25'
+    rateRange.value = String(st.rate)
+    rateRange.setAttribute('title', '拖拽调整倍速（0.5x ~ 2x）')
+    rateRange.addEventListener('input', function () {
+      setRate(Number(rateRange.value))
+    })
     rateRow.appendChild(rateHead)
-    rateRow.appendChild(rateBtns)
+    rateRow.appendChild(rateTicks)
+    rateRow.appendChild(rateRange)
     pane('play').appendChild(rateRow)
 
-    // 轮播/来源
-    var row3 = el('div', 'dsbili-btnrow')
-    carouselBtn = el('button', 'dsbili-btn', '🔁 列表连播')
-    carouselBtn.setAttribute('title', '放完当前视频自动播列表下一支（与「单曲循环」互斥）')
-    carouselBtn.addEventListener('click', toggleCarousel)
-    var refreshBtn = el('button', 'dsbili-btn', '🔄 刷新列表')
+    var refreshBtn = el('button', 'dsbili-btn', '🔄')
+    refreshBtn.id = 'dsbili-refresh-btn'
     refreshBtn.setAttribute('title', '重新拉取当前来源（热门/排行榜/首页推荐/番剧）的列表')
     refreshBtn.addEventListener('click', function () {
       st.index = -1
+      if (st.source === 'pgc') st.pgcPage = st.pgcPage || 1
       loadQueue()
       persist()
     })
-    // 单曲循环：高清与单文件模式都支持（与「列表连播」互斥）。
-    loopBtn = el('button', 'dsbili-btn', '🔂 单曲循环')
-    loopBtn.id = 'dsbili-loop-btn'
-    loopBtn.setAttribute('title', '当前视频放完从头再播（与「列表连播」互斥）')
-    loopBtn.addEventListener('click', toggleLoop)
-    row3.appendChild(carouselBtn)
-    row3.appendChild(loopBtn)
-    row3.appendChild(refreshBtn)
 
     var row4 = el('div', 'dsbili-btnrow')
     srcPopular = el('button', 'dsbili-btn', '热门')
+    srcPopular.id = 'dsbili-src-popular'
     srcPopular.addEventListener('click', function () {
       st.source = 'popular'
       st.sourcePicked = true
       st.index = -1
+      clearViewQueue()
       syncButtons()
       loadQueue()
       persist()
     })
-    srcRanking = el('button', 'dsbili-btn', '排行榜')
+    srcRanking = el('button', 'dsbili-btn', '排行')
+    srcRanking.id = 'dsbili-src-ranking'
     srcRanking.addEventListener('click', function () {
       st.source = 'ranking'
       st.sourcePicked = true
       st.index = -1
+      clearViewQueue()
       syncButtons()
       loadQueue()
       persist()
     })
-    srcDanceUp = el('button', 'dsbili-btn', '宅舞区')
+    srcDanceUp = el('button', 'dsbili-btn', '宅舞')
+    srcDanceUp.id = 'dsbili-src-danceup'
     srcDanceUp.setAttribute('title', '宅舞区：按 宅舞/翻跳 搜索完整舞蹈投稿；时长 45s~20min、每个 UP主最多 2 条')
     srcDanceUp.addEventListener('click', function () {
       st.source = 'danceup'
       st.sourcePicked = true
       st.index = -1
+      clearViewQueue()
       syncButtons()
       loadQueue()
       persist()
     })
-    srcFeed = el('button', 'dsbili-btn', '首页推荐')
+    srcFeed = el('button', 'dsbili-btn', '推荐')
+    srcFeed.id = 'dsbili-src-feed'
     srcFeed.setAttribute('title', '登录后可用：账号首页推荐（需先扫码登录）')
     srcFeed.addEventListener('click', function () {
       if (!st.loggedIn) {
@@ -5607,6 +7666,7 @@
       st.source = 'feed'
       st.sourcePicked = true
       st.index = -1
+      clearViewQueue()
       syncButtons()
       loadQueue()
       persist()
@@ -5623,6 +7683,7 @@
       st.sourcePicked = true
       st.index = -1
       st.pgcPage = 1
+      clearViewQueue()
       syncButtons()
       loadQueue()
       persist()
@@ -5631,9 +7692,12 @@
     row4.appendChild(srcPopular)
     row4.appendChild(srcRanking)
     row4.appendChild(srcPgc)
-    // 宅舞区单独一行：来源按钮 + 排序下拉（对齐 B 站搜索原版排序项）。
+    row4.appendChild(srcDanceUp)
+    row4.appendChild(refreshBtn)
+    // 宅舞区排序：只有来源=宅舞区时才显示，不再常驻一行。
     var row4b = el('div', 'dsbili-btnrow')
-    row4b.appendChild(srcDanceUp)
+    row4b.setAttribute('hidden', '')
+    srcDanceUpSortWrap = row4b
     srcDanceUpSort = el('select', 'dsbili-sort')
     srcDanceUpSort.setAttribute('title', '排序：综合排序 / 最多播放 / 最新发布 / 最多弹幕 / 最多收藏')
     var sortOptions = [
@@ -5686,6 +7750,8 @@
     volRow.appendChild(volRange)
     // 放在进度条下面、高清区前面（都是滑动条，聚在一起）
     pane('play').insertBefore(volRow, hdRow)
+    // 倍速紧跟在音量下面（滑动条 + 刻度），不再占底部两行按钮。
+    pane('play').insertBefore(rateRow, hdRow)
 
     // 界面不透明度
     var surfRow = el('div', 'dsbili-row')
@@ -5705,7 +7771,7 @@
     })
     surfRow.appendChild(surfHead)
     surfRow.appendChild(surfaceRange)
-    pane('settings').appendChild(surfRow)
+    secLook.appendChild(surfRow)
 
     // 蒙版
     var veilRow = el('div', 'dsbili-row')
@@ -5726,14 +7792,204 @@
     })
     veilRow.appendChild(veilHead)
     veilRow.appendChild(veilRange)
-    pane('settings').appendChild(veilRow)
+    secLook.appendChild(veilRow)
+
+    // ── 自动跳过片头片尾：总开关；片头广告 / 片尾推荐（一行，各带 ? 说明）；自定义片头/片尾时长 ──
+    var skipRow = el('div', 'dsbili-row dsbili-skiprow')
+
+    // 总开关
+    var skipTop = el('div', 'dsbili-skip-top')
+    var skipLabel = el('label', 'dsbili-skip-label dsbili-skip-master')
+    skipToggle = el('input', 'dsbili-checkbox')
+    skipToggle.type = 'checkbox'
+    skipToggle.id = 'dsbili-skip-toggle'
+    skipToggle.checked = st.skipIntro === true
+    skipToggle.addEventListener('change', function () {
+      st.skipIntro = skipToggle.checked === true
+      resetSkipFlags()
+      persist()
+    })
+    skipLabel.appendChild(skipToggle)
+    skipLabel.appendChild(el('span', null, '自动跳过片头片尾'))
+    skipTop.appendChild(skipLabel)
+    skipTop.appendChild(helpDot('按 B 站官方给每集标记的片头（op）/ 片尾（ed）区间自动跳过；没有官方标记的集可在下方勾选「片头时长 / 片尾时长」自定义。只在 DASH 分轨播放时生效。'))
+    skipRow.appendChild(skipTop)
+
+    // 附加项：片头广告 / 片尾推荐，同一行，各带一个小问号
+    var skipOpts = el('div', 'dsbili-skipopts')
+
+    var skipAdLabel = el('label', 'dsbili-skip-label')
+    skipAdToggle = el('input', 'dsbili-checkbox')
+    skipAdToggle.type = 'checkbox'
+    skipAdToggle.id = 'dsbili-skip-ad-toggle'
+    skipAdToggle.checked = st.skipAd !== false
+    skipAdToggle.addEventListener('change', function () {
+      st.skipAd = skipAdToggle.checked === true
+      resetSkipFlags()
+      persist()
+    })
+    skipAdLabel.appendChild(skipAdToggle)
+    skipAdLabel.appendChild(el('span', null, '片头广告'))
+    skipOpts.appendChild(skipAdLabel)
+    skipOpts.appendChild(helpDot('连同片头前的广告 / 前情提要一起跳过：从本集开头直接跳到片头结束。关闭后：开头广告照常播，到片头开始点仍会跳过片头本身。'))
+
+    var skipRecLabel = el('label', 'dsbili-skip-label')
+    skipRecToggle = el('input', 'dsbili-checkbox')
+    skipRecToggle.type = 'checkbox'
+    skipRecToggle.id = 'dsbili-skip-rec-toggle'
+    skipRecToggle.checked = st.skipRec !== false
+    skipRecToggle.addEventListener('change', function () {
+      st.skipRec = skipRecToggle.checked === true
+      resetSkipFlags()
+      persist()
+    })
+    skipRecLabel.appendChild(skipRecToggle)
+    skipRecLabel.appendChild(el('span', null, '片尾推荐'))
+    skipOpts.appendChild(skipRecLabel)
+    skipOpts.appendChild(helpDot('连同片尾后的下集预告 / 推荐一起跳过：进入片尾时直接进下一集（连播 / 循环照常）。关闭后：只跳过片尾本身，片尾后的推荐会照常播完再进下一集。'))
+    skipRow.appendChild(skipOpts)
+
+    // 自定义时长：前面的复选框 = 启用自定义（覆盖官方标记）；输入框后的 + = 把当前播放位置填进来
+    var skipCustom = el('div', 'dsbili-skipcustom')
+
+    var skipIntroRow = el('div', 'dsbili-skiprowline')
+    var skipIntroLabel = el('label', 'dsbili-skip-label')
+    skipIntroLabel.setAttribute('title', '勾选后改用这里的自定义片头时长（覆盖官方标记，从本集开头算起）')
+    skipCustomIntroToggle = el('input', 'dsbili-checkbox')
+    skipCustomIntroToggle.type = 'checkbox'
+    skipCustomIntroToggle.id = 'dsbili-custom-intro-toggle'
+    skipCustomIntroToggle.checked = st.customIntro === true
+    skipCustomIntroToggle.addEventListener('change', function () {
+      st.customIntro = skipCustomIntroToggle.checked === true
+      resetSkipFlags()
+      persist()
+    })
+    skipIntroLabel.appendChild(skipCustomIntroToggle)
+    skipIntroLabel.appendChild(el('span', null, '片头时长'))
+    skipIntroRow.appendChild(skipIntroLabel)
+
+    skipIntroInput = el('input', 'dsbili-skipnum-input')
+    skipIntroInput.type = 'number'
+    skipIntroInput.id = 'dsbili-skip-intro'
+    skipIntroInput.min = '0'
+    skipIntroInput.max = '3600'
+    skipIntroInput.step = '1'
+    skipIntroInput.value = String(Math.round(st.skipIntroSec))
+    skipIntroInput.setAttribute('title', '自定义片头时长（秒）：勾选左边复选框后才生效，覆盖官方片头标记')
+    skipIntroInput.addEventListener('change', function () {
+      st.skipIntroSec = clampNum(skipIntroInput.value, 0, 3600)
+      skipIntroInput.value = String(st.skipIntroSec)
+      resetSkipFlags()
+      persist()
+    })
+    skipIntroRow.appendChild(skipIntroInput)
+    skipIntroRow.appendChild(el('span', 'dsbili-skipunit', '秒'))
+
+    var skipIntroAdd = el('button', 'dsbili-skipadd-btn', '+')
+    skipIntroAdd.type = 'button'
+    skipIntroAdd.id = 'dsbili-skip-intro-add'
+    skipIntroAdd.setAttribute('title', '添加当前时间为片头')
+    skipIntroAdd.setAttribute('aria-label', '添加当前时间为片头')
+    skipIntroAdd.addEventListener('click', function () {
+      var vt = null
+      try {
+        if (video !== null && isFinite(video.currentTime) && video.currentTime >= 0) vt = Number(video.currentTime)
+      } catch (e) {
+        vt = null
+      }
+      if (vt === null) {
+        setStatus('还没有播放中的视频，无法取当前时间', 'error')
+        return
+      }
+      st.skipIntroSec = clampNum(Math.round(vt), 0, 3600)
+      st.customIntro = true
+      skipIntroInput.value = String(st.skipIntroSec)
+      if (skipCustomIntroToggle !== null) skipCustomIntroToggle.checked = true
+      resetSkipFlags()
+      persist()
+      setStatus('已把当前时间 ' + formatTime(st.skipIntroSec) + ' 设为片头时长（自定义）', 'ok')
+    })
+    skipIntroRow.appendChild(skipIntroAdd)
+    skipCustom.appendChild(skipIntroRow)
+
+    var skipOutroRow = el('div', 'dsbili-skiprowline')
+    var skipOutroLabel = el('label', 'dsbili-skip-label')
+    skipOutroLabel.setAttribute('title', '勾选后改用这里的自定义片尾时长（覆盖官方标记，从结尾往前算）')
+    skipCustomOutroToggle = el('input', 'dsbili-checkbox')
+    skipCustomOutroToggle.type = 'checkbox'
+    skipCustomOutroToggle.id = 'dsbili-custom-outro-toggle'
+    skipCustomOutroToggle.checked = st.customOutro === true
+    skipCustomOutroToggle.addEventListener('change', function () {
+      st.customOutro = skipCustomOutroToggle.checked === true
+      resetSkipFlags()
+      persist()
+    })
+    skipOutroLabel.appendChild(skipCustomOutroToggle)
+    skipOutroLabel.appendChild(el('span', null, '片尾时长'))
+    skipOutroRow.appendChild(skipOutroLabel)
+
+    skipOutroInput = el('input', 'dsbili-skipnum-input')
+    skipOutroInput.type = 'number'
+    skipOutroInput.id = 'dsbili-skip-outro'
+    skipOutroInput.min = '0'
+    skipOutroInput.max = '3600'
+    skipOutroInput.step = '1'
+    skipOutroInput.value = String(Math.round(st.skipOutroSec))
+    skipOutroInput.setAttribute('title', '自定义片尾时长（秒）：勾选左边复选框后才生效，覆盖官方片尾标记；到「总时长 − 该秒数」时直接进下一集')
+    skipOutroInput.addEventListener('change', function () {
+      st.skipOutroSec = clampNum(skipOutroInput.value, 0, 3600)
+      skipOutroInput.value = String(st.skipOutroSec)
+      resetSkipFlags()
+      persist()
+    })
+    skipOutroRow.appendChild(skipOutroInput)
+    skipOutroRow.appendChild(el('span', 'dsbili-skipunit', '秒'))
+
+    var skipOutroAdd = el('button', 'dsbili-skipadd-btn', '+')
+    skipOutroAdd.type = 'button'
+    skipOutroAdd.id = 'dsbili-skip-outro-add'
+    skipOutroAdd.setAttribute('title', '添加当前时间为片尾')
+    skipOutroAdd.setAttribute('aria-label', '添加当前时间为片尾')
+    skipOutroAdd.addEventListener('click', function () {
+      var vt = null
+      var vdur = 0
+      try {
+        if (video !== null && isFinite(video.currentTime) && video.currentTime >= 0) vt = Number(video.currentTime)
+        if (video !== null && isFinite(video.duration) && video.duration > 0) vdur = Number(video.duration)
+      } catch (e) {
+        vt = null
+        vdur = 0
+      }
+      if (vdur <= 0) vdur = Number(st.duration) || 0
+      if (vt === null || !(vdur > 0)) {
+        setStatus('还没有可用的视频时长，无法计算片尾时长', 'error')
+        return
+      }
+      if (vt >= vdur - 1) {
+        setStatus('已到结尾附近，无法把当前位置设为片尾时长', 'error')
+        return
+      }
+      // 「片尾时长」是从结尾往前算的秒数：填入 总时长 − 当前位置（等价于把当前位置设为片尾起点）
+      st.skipOutroSec = clampNum(Math.round(vdur - vt), 1, 3600)
+      st.customOutro = true
+      skipOutroInput.value = String(st.skipOutroSec)
+      if (skipCustomOutroToggle !== null) skipCustomOutroToggle.checked = true
+      resetSkipFlags()
+      persist()
+      setStatus('已把当前时间起算到结尾的 ' + formatTime(st.skipOutroSec) + ' 设为片尾时长（自定义）', 'ok')
+    })
+    skipOutroRow.appendChild(skipOutroAdd)
+    skipCustom.appendChild(skipOutroRow)
+
+    skipRow.appendChild(skipCustom)
+    secPlay.appendChild(skipRow)
 
     // ── 弹幕外观（对齐 B 站播放器：字号 / 不透明度 / 速度 / 显示区域）──
     var dmSettingsHead = el('div', 'dsbili-rowhead')
     dmSettingsHead.appendChild(el('span', null, '弹幕设置'))
     var dmHint = el('span', 'dsbili-valued', '跟随画面比例')
     dmSettingsHead.appendChild(dmHint)
-    pane('settings').appendChild(dmSettingsHead)
+    secPlay.appendChild(dmSettingsHead)
 
     var dmSizeRow = el('div', 'dsbili-row')
     var dmSizeHead = el('div', 'dsbili-rowhead')
@@ -5753,7 +8009,7 @@
     })
     dmSizeRow.appendChild(dmSizeHead)
     dmSizeRow.appendChild(dmSizeRange)
-    pane('settings').appendChild(dmSizeRow)
+    secPlay.appendChild(dmSizeRow)
 
     var dmOpacityRow = el('div', 'dsbili-row')
     var dmOpacityHead = el('div', 'dsbili-rowhead')
@@ -5773,7 +8029,7 @@
     })
     dmOpacityRow.appendChild(dmOpacityHead)
     dmOpacityRow.appendChild(dmOpacityRange)
-    pane('settings').appendChild(dmOpacityRow)
+    secPlay.appendChild(dmOpacityRow)
 
     var dmSpeedRow = el('div', 'dsbili-row')
     var dmSpeedHead = el('div', 'dsbili-rowhead')
@@ -5800,7 +8056,7 @@
     }
     dmSpeedRow.appendChild(dmSpeedHead)
     dmSpeedRow.appendChild(dmSpeedBtnsWrap)
-    pane('settings').appendChild(dmSpeedRow)
+    secPlay.appendChild(dmSpeedRow)
 
     var dmAreaRow = el('div', 'dsbili-row')
     var dmAreaHead = el('div', 'dsbili-rowhead')
@@ -5819,14 +8075,9 @@
     })
     dmAreaRow.appendChild(dmAreaHead)
     dmAreaRow.appendChild(dmAreaRange)
-    pane('settings').appendChild(dmAreaRow)
+    secPlay.appendChild(dmAreaRow)
     syncDmSettings()
 
-    // ── 插件信息：GitHub 主页跳转 + 检查更新 ──
-    var aboutHead = el('div', 'dsbili-rowhead dsbili-about-head')
-    aboutHead.appendChild(el('span', null, '插件信息'))
-    aboutHead.appendChild(el('span', 'dsbili-valued', 'v' + str(d.version)))
-    pane('settings').appendChild(aboutHead)
 
     var aboutRow = el('div', 'dsbili-btnrow')
     githubBtn = el('button', 'dsbili-btn', '🐙 GitHub 主页')
@@ -5839,16 +8090,14 @@
     updateBtn.setAttribute('title', '检查 GitHub 上是否有新版本')
     updateBtn.addEventListener('click', checkUpdates)
     aboutRow.appendChild(updateBtn)
-    pane('settings').appendChild(aboutRow)
+    secAbout.appendChild(aboutRow)
 
     updateStatusEl = el('div', 'dsbili-status dsbili-update-status', '')
     updateStatusEl.setAttribute('data-level', '')
-    pane('settings').appendChild(updateStatusEl)
+    secAbout.appendChild(updateStatusEl)
     renderUpdateInfo()
 
-    // 轮播 / 来源切换：放在音量·界面不透明度·蒙版之后、列表之前 ——
-    // 选完来源立刻在下方看到对应列表（用户反馈的布局顺序）。
-    pane('queue').appendChild(row3)
+    // 来源切换 + 列表（row3 播放模式已移到播放页）
     pane('queue').appendChild(row4)
     pane('queue').appendChild(row4b)
 
@@ -5918,6 +8167,7 @@
     }
     restoreState()
     startEndWatchdog()
+    startFpsMeter()
     // 拉一次登录态（只显示昵称/头像，绝不回显 Cookie）。
     refreshAuth()
     // 主题切换时重新套用透明度
@@ -5968,6 +8218,9 @@
           dmResize()
           dmLastFrame = 0 // 避免 resize 后一帧按大 dt 跳
         }
+        // 窗口变小：面板尺寸/位置重新夹进视口，避免右/下边被裁。
+        if (panel !== null && st.panelSize) applyPanelSize(st.panelSize)
+        if (panel !== null && st.panelPos) applyPanelPos(st.panelPos)
       })
     } catch (e) {
       /* ignore */
@@ -6042,6 +8295,15 @@
             /* ignore */
           }
           endWatchTimer = null
+        }
+        if (fpsTimer !== null) {
+          try {
+            global.clearInterval(fpsTimer)
+          } catch (e) {
+            /* ignore */
+          }
+          fpsTimer = null
+          fpsLast = null
         }
         destroyDash()
         hideLayer()

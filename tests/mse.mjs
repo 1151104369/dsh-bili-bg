@@ -315,6 +315,34 @@ ok('exposes parse helpers', !!(dash._boxHeaderAt && dash._initEndOf && dash._med
   const bytes2 = await dash._readAtMost(res2, 300)
   ok('readAtMost truncates arrayBuffer fallback', bytes2.length === 300, bytes2.length)
 }
+// 半死 CDN：读完 headers 后 body 永远没有新数据 → 必须在停滞超时后 reject 并 cancel，
+// 不能一直挂到 20s 初始化看门狗（那样只会得到笼统的「初始化超时」）。
+{
+  let cancelled = false
+  const res = {
+    body: {
+      getReader() {
+        return {
+          read: () => new Promise(() => {}),
+          cancel: () => {
+            cancelled = true
+          },
+        }
+      },
+    },
+  }
+  let err = null
+  try {
+    await dash._readAtMost(res, 4096, 80)
+  } catch (e) {
+    err = e
+  }
+  ok(
+    'readAtMost aborts stalled init read (half-dead CDN)',
+    !!err && /停滞/.test(String(err.message)) && cancelled,
+    { msg: err && err.message, cancelled },
+  )
+}
 
 // box 切分器 / fragment 组装：任意粒度分块（包括把 mdat 从中间切断）都必须切出完整 box。
 // 回归：MSE 解析器有状态，若 append 停在 mdat 中间，下一次 append 新 moof 会 MEDIA_ERR_DECODE。
@@ -807,6 +835,305 @@ ok('supported() false without MediaSource', dash.supported() === false)
     if (savedMS3 !== undefined) globalThis.MediaSource = savedMS3
     else delete globalThis.MediaSource
     if (savedURL3 !== undefined) globalThis.URL = savedURL3
+    else delete globalThis.URL
+  }
+  // ── QuotaExceeded：必须强制收紧缓冲窗口 ──
+  // 旧逻辑按正常窗口回收（前方 max(horizon*2,240) 秒内不删）；当已缓冲没超过该窗口时
+  // 回收什么都不会删 → 同步重试 append 再次 QuotaExceeded → 无限自旋（append 计数暴涨、掉帧）。
+  {
+    const initVQ = join(box('ftyp', ascii('isom')), box('moov', box('trak', box('mdia', mdhd(16000)))))
+    let appendCalls = 0
+    const removes = []
+    let quotaBlocked = true
+    function SBQ(kind) {
+      const sb = {
+        updating: false,
+        buffered: { length: 1, start: () => 0, end: () => 50 },
+        listeners: {},
+        addEventListener(t, h) {
+          ;(sb.listeners[t] = sb.listeners[t] || []).push(h)
+        },
+        removeEventListener() {},
+        abort() {
+          sb.updating = false
+        },
+        remove(a, b) {
+          removes.push([kind, Math.round(a), Math.round(b)])
+          quotaBlocked = false
+          sb.updating = true
+          setTimeout(() => {
+            sb.updating = false
+            ;(sb.listeners.updateend || []).forEach((h) => h())
+          }, 0)
+        },
+        appendBuffer() {
+          appendCalls += 1
+          if (quotaBlocked) {
+            const err = new Error('quota')
+            err.name = 'QuotaExceededError'
+            throw err
+          }
+          sb.updating = true
+          setTimeout(() => {
+            sb.updating = false
+            ;(sb.listeners.updateend || []).forEach((h) => h())
+          }, 0)
+        },
+      }
+      return sb
+    }
+    function MSQ() {
+      const ms = {
+        readyState: 'open',
+        duration: NaN,
+        listeners: {},
+        addEventListener(t, h) {
+          ;(ms.listeners[t] = ms.listeners[t] || []).push(h)
+        },
+        removeEventListener() {},
+        addSourceBuffer() {
+          return SBQ('video')
+        },
+        endOfStream() {},
+      }
+      setTimeout(() => (ms.listeners.sourceopen || []).forEach((h) => h()), 0)
+      return ms
+    }
+    const savedMSQ = globalThis.MediaSource
+    const savedURLQ = globalThis.URL
+    globalThis.MediaSource = MSQ
+    globalThis.URL = { createObjectURL: () => 'blob:q', revokeObjectURL() {} }
+    const playerQ = dash.create({
+      video: { currentTime: 0, paused: true, fastSeek() {}, play() {}, set src(u) {}, get src() { return '' } },
+      duration: 100,
+      horizon: 5,
+      evictBehind: 3,
+      tickMs: 100000,
+      tracks: { video: { media: '/m?kind=video', mimeType: 'video/mp4', codecs: 'avc1.640028' } },
+      fetchFn: (url, init) => {
+        const range = String((init && init.headers && init.headers.Range) || '')
+        if (range.indexOf('bytes=0-') === 0) {
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => String(initVQ.length), has: () => true },
+            arrayBuffer: () => Promise.resolve(Uint8Array.from(initVQ)),
+          })
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 206,
+          headers: { get: () => '999', has: () => true },
+          body: { getReader: () => ({ read: () => Promise.resolve({ done: true }), cancel() {} }) },
+        })
+      },
+    })
+    playerQ.load()
+    await sleep(200)
+    ok(
+      'QuotaExceeded triggers forced eviction (narrow window)',
+      removes.length > 0 && removes.some((r) => r[1] <= 16),
+      removes,
+    )
+    ok('QuotaExceeded does not spin forever', appendCalls < 50, appendCalls)
+    playerQ.destroy()
+    if (savedMSQ !== undefined) globalThis.MediaSource = savedMSQ
+    else delete globalThis.MediaSource
+    if (savedURLQ !== undefined) globalThis.URL = savedURLQ
+    else delete globalThis.URL
+  }
+  // ── 往回拖（seek 到已缓冲区间之前）不能被「身后的旧 range」锁死背压 ──
+  // 回归：曾在 anchor 不在缓冲区间时用 bufferedEnd 兜底；往回拖时 anchor 在旧 range 之前，
+  // endAt-anchor 巨大 → 背压一直等待 → 读循环不启动 → 进度条拉不回去。
+  {
+    let reads = 0
+    function SB4() {
+      const sb = {
+        updating: false,
+        buffered: { length: 1, start: () => 481.72, end: () => 506.72 },
+        listeners: {},
+        addEventListener(t, h) {
+          ;(sb.listeners[t] = sb.listeners[t] || []).push(h)
+        },
+        removeEventListener() {},
+        abort() {
+          sb.updating = false
+        },
+        remove() {},
+        appendBuffer() {
+          sb.updating = true
+          setTimeout(() => {
+            sb.updating = false
+            ;(sb.listeners.updateend || []).forEach((h) => h())
+          }, 0)
+        },
+      }
+      return sb
+    }
+    function MS4() {
+      const ms = {
+        readyState: 'open',
+        duration: NaN,
+        listeners: {},
+        addEventListener(t, h) {
+          ;(ms.listeners[t] = ms.listeners[t] || []).push(h)
+        },
+        removeEventListener() {},
+        addSourceBuffer() {
+          return SB4()
+        },
+        endOfStream() {},
+      }
+      setTimeout(() => (ms.listeners.sourceopen || []).forEach((h) => h()), 0)
+      return ms
+    }
+    const savedMS4b = globalThis.MediaSource
+    const savedURL4b = globalThis.URL
+    globalThis.MediaSource = MS4
+    globalThis.URL = { createObjectURL: () => 'blob:back', revokeObjectURL() {} }
+    const initV4b = join(box('ftyp', ascii('isom')), box('moov', box('trak', box('mdia', mdhd(16000)))))
+    const chunk4b = join(moofWithDecode(16000 * 1), box('mdat', new Uint8Array(64).fill(4)))
+    const player4b = dash.create({
+      video: { currentTime: 400, paused: false, fastSeek() {}, play() {}, set src(u) {}, get src() { return '' } },
+      duration: 1191,
+      horizon: 70,
+      evictBehind: 3,
+      tickMs: 100000,
+      tracks: { video: { media: '/m?kind=video', mimeType: 'video/mp4', codecs: 'avc1.640028' } },
+      fetchFn: (url, init) => {
+        const range = String((init && init.headers && init.headers.Range) || '')
+        if (range.indexOf('bytes=0-') === 0) {
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => String(initV4b.length), has: () => true },
+            arrayBuffer: () => Promise.resolve(Uint8Array.from(initV4b)),
+          })
+        }
+        let i = 0
+        return Promise.resolve({
+          ok: true,
+          status: 206,
+          headers: { get: () => '999999', has: () => true },
+          body: {
+            getReader() {
+              return {
+                read() {
+                  reads += 1
+                  if (i >= 100) return Promise.resolve({ done: true })
+                  i += 1
+                  return Promise.resolve({ done: false, value: Uint8Array.from(chunk4b) })
+                },
+                cancel() {},
+              }
+            },
+          },
+        })
+      },
+    })
+    player4b.load()
+    await sleep(400)
+    ok('backward seek: far old buffered range does not block refill reads', reads > 0, reads)
+    player4b.destroy()
+    if (savedMS4b !== undefined) globalThis.MediaSource = savedMS4b
+    else delete globalThis.MediaSource
+    if (savedURL4b !== undefined) globalThis.URL = savedURL4b
+    else delete globalThis.URL
+  }
+  // ── anchor 落在两个 buffered range 之间的 gap：也不许用后方 range 末端限流 ──
+  {
+    let reads = 0
+    function SB4c() {
+      const sb = {
+        updating: false,
+        buffered: { length: 2, start: (i) => (i === 0 ? 40 : 700), end: (i) => (i === 0 ? 400 : 900) },
+        listeners: {},
+        addEventListener(t, h) {
+          ;(sb.listeners[t] = sb.listeners[t] || []).push(h)
+        },
+        removeEventListener() {},
+        abort() {
+          sb.updating = false
+        },
+        remove() {},
+        appendBuffer() {
+          sb.updating = true
+          setTimeout(() => {
+            sb.updating = false
+            ;(sb.listeners.updateend || []).forEach((h) => h())
+          }, 0)
+        },
+      }
+      return sb
+    }
+    function MS4c() {
+      const ms = {
+        readyState: 'open',
+        duration: NaN,
+        listeners: {},
+        addEventListener(t, h) {
+          ;(ms.listeners[t] = ms.listeners[t] || []).push(h)
+        },
+        removeEventListener() {},
+        addSourceBuffer() {
+          return SB4c()
+        },
+        endOfStream() {},
+      }
+      setTimeout(() => (ms.listeners.sourceopen || []).forEach((h) => h()), 0)
+      return ms
+    }
+    const savedMS4c = globalThis.MediaSource
+    const savedURL4c = globalThis.URL
+    globalThis.MediaSource = MS4c
+    globalThis.URL = { createObjectURL: () => 'blob:gap', revokeObjectURL() {} }
+    const initV4c = join(box('ftyp', ascii('isom')), box('moov', box('trak', box('mdia', mdhd(16000)))))
+    const chunk4c = join(moofWithDecode(16000 * 1), box('mdat', new Uint8Array(64).fill(4)))
+    const player4c = dash.create({
+      video: { currentTime: 550, paused: false, fastSeek() {}, play() {}, set src(u) {}, get src() { return '' } },
+      duration: 1200,
+      horizon: 180,
+      evictBehind: 3,
+      tickMs: 100000,
+      tracks: { video: { media: '/m?kind=video', mimeType: 'video/mp4', codecs: 'avc1.640028' } },
+      fetchFn: (url, init) => {
+        const range = String((init && init.headers && init.headers.Range) || '')
+        if (range.indexOf('bytes=0-') === 0) {
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => String(initV4c.length), has: () => true },
+            arrayBuffer: () => Promise.resolve(Uint8Array.from(initV4c)),
+          })
+        }
+        let i = 0
+        return Promise.resolve({
+          ok: true,
+          status: 206,
+          headers: { get: () => '999999', has: () => true },
+          body: {
+            getReader() {
+              return {
+                read() {
+                  reads += 1
+                  if (i >= 100) return Promise.resolve({ done: true })
+                  i += 1
+                  return Promise.resolve({ done: false, value: Uint8Array.from(chunk4c) })
+                },
+                cancel() {},
+              }
+            },
+          },
+        })
+      },
+    })
+    player4c.load()
+    await sleep(400)
+    ok('gap anchor: forward buffered range does not block refill reads', reads > 0, reads)
+    player4c.destroy()
+    if (savedMS4c !== undefined) globalThis.MediaSource = savedMS4c
+    else delete globalThis.MediaSource
+    if (savedURL4c !== undefined) globalThis.URL = savedURL4c
     else delete globalThis.URL
   }
   // ── 停滞看门狗:挂死流(不吐数据不报错)→ 按阈值反复重连 → 连续 3 次后降级 ──

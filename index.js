@@ -47,6 +47,7 @@ import { listDirs } from './lib/browse.js'
 import { pickSavePath } from './lib/save-dialog.js'
 import { describeFfmpeg, installFfmpeg, getInstallState, cancelInstall } from './lib/ffmpeg.js'
 import { fetchDanmaku } from './lib/danmaku.js'
+import { reportHeartbeat } from './lib/report.js'
 import { checkUpdate, REPO_URL, REPO_OWNER, REPO_NAME, safeExternalUrl } from './lib/update.js'
 import { BOOTSTRAP_GLOBAL, buildInjectionRows } from './lib/injections.js'
 
@@ -58,7 +59,7 @@ export const name = 'dsh-bili-bg'
 export const inject = []
 
 /** 与 package.json 的 version 保持一致。 */
-export const VERSION = '0.15.0'
+export const VERSION = '0.16.0'
 
 const CONFIG_ROUTE = `${ROUTE_PREFIX}/config.json`
 const PLAY_ROUTE = `${ROUTE_PREFIX}/play`
@@ -66,6 +67,7 @@ const MEDIA_ROUTE = `${ROUTE_PREFIX}/media`
 const QUEUE_ROUTE = `${ROUTE_PREFIX}/queue`
 const PGC_ROUTE = `${ROUTE_PREFIX}/pgc`
 const STATE_ROUTE = `${ROUTE_PREFIX}/state`
+const REPORT_ROUTE = `${ROUTE_PREFIX}/report`
 const AUTH_QR_ROUTE = `${ROUTE_PREFIX}/auth/qr`
 const AUTH_POLL_ROUTE = `${ROUTE_PREFIX}/auth/poll`
 const AUTH_STATUS_ROUTE = `${ROUTE_PREFIX}/auth/status`
@@ -237,6 +239,7 @@ export function apply(ctx) {
     // 列表页「番剧」来源：正在追 / 最近更新 / 索引
     pgc: PGC_ROUTE,
     state: STATE_ROUTE,
+    report: REPORT_ROUTE,
     auth: {
       create: AUTH_QR_ROUTE,
       image: AUTH_QR_ROUTE,
@@ -912,7 +915,15 @@ export function apply(ctx) {
               return
             }
             try {
-              sendJson(res, 200, await fetchDanmaku(cid))
+              let cookie = ''
+              try {
+                cookie = buildCookieHeader(homeDir)
+              } catch {
+                cookie = ''
+              }
+              // dur（秒）：登录态走官方 seg.so 分段完整池时用来估算段数
+              const durParam = Number(url.searchParams.get('dur')) || 0
+              sendJson(res, 200, await fetchDanmaku(cid, { cookie, duration: durParam }))
             } catch (error) {
               sendJson(res, 502, { ok: false, error: describe(error), list: [] })
             }
@@ -962,6 +973,44 @@ export function apply(ctx) {
                 sendJson(res, 200, { ok: true, state: merged })
               })
               .catch((error) => sendJson(res, 400, { ok: false, error: describe(error) }))
+          },
+        }),
+      )
+
+      // 播放进度上报：把本地播放进度写进 B 站账号的观看历史（心跳接口）。
+      // POST JSON：{bvid, aid, cid, epId, seasonId, seasonType, playedTime, duration}
+      disposers.push(
+        child.webServer.register({
+          kind: 'exact',
+          path: REPORT_ROUTE,
+          handler: (req, res) => {
+            const method = String(req.method ?? 'GET').toUpperCase()
+            if (method !== 'POST') {
+              sendJson(res, 405, { ok: false, error: 'POST only' })
+              return
+            }
+            readBody(req, 16 * 1024)
+              .then((text) => {
+                let body
+                try {
+                  body = JSON.parse(text || '{}')
+                } catch (error) {
+                  sendJson(res, 400, { ok: false, error: `invalid json: ${describe(error)}` })
+                  return undefined
+                }
+                if (!body || typeof body !== 'object') {
+                  sendJson(res, 400, { ok: false, error: 'body must be a json object' })
+                  return undefined
+                }
+                return reportHeartbeat(homeDir, body).then((out) => sendJson(res, 200, out))
+              })
+              .catch((error) => {
+                try {
+                  sendJson(res, 200, { ok: false, error: describe(error) })
+                } catch {
+                  /* ignore */
+                }
+              })
           },
         }),
       )

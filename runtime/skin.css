@@ -235,13 +235,14 @@ body:not([data-ds-dark-theme]) #dsbili-launch {
   right: 16px;
   top: 80px;
   z-index: 906;
-  width: 300px;
+  width: 420px;
   /* 窄窗口下也别超出视口（否则右侧标题栏/退出按钮会被裁掉） */
   max-width: calc(100vw - 24px);
-  /* 固定高度：播放/列表等标签页切换时面板长度保持一致，不会忽长忽短 */
-  height: min(78vh, 660px);
-  max-height: min(82vh, 700px);
-  /* 面板本体**不滚动**：标题栏是固定的一段，滚动发生在 .dsbili-body 内部。 */
+  /* 固定高度：播放/发现/下载/设置切换时面板长度保持一致 */
+  height: min(86vh, 820px);
+  max-height: calc(100vh - 24px);
+  min-width: 320px;
+  min-height: 380px;
   overflow: hidden;
   display: none;
   flex-direction: column;
@@ -263,6 +264,376 @@ body:not([data-ds-dark-theme]) #dsbili-launch {
 
 #dsbili-panel[data-open="1"] {
   display: flex;
+}
+
+/* App Shell：左导航 + 右内容 + 底部 Mini Player */
+#dsbili-panel > .dsbili-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  min-width: 0;
+}
+.dsbili-nav {
+  flex: 0 0 46px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 4px;
+  box-sizing: border-box;
+  border-right: 1px solid rgba(198, 220, 246, 0.12);
+  background: rgba(255, 255, 255, 0.025);
+}
+.dsbili-navbtn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 7px 2px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 9.5px;
+  font-family: inherit;
+  opacity: 0.68;
+}
+.dsbili-navbtn:hover {
+  background: rgba(255, 255, 255, 0.07);
+  opacity: 0.95;
+}
+.dsbili-navbtn[data-active="1"] {
+  background: rgba(90, 160, 230, 0.2);
+  border-color: rgba(140, 200, 255, 0.28);
+  color: #dbeafe;
+  opacity: 1;
+}
+.dsbili-navicon {
+  font-size: 15px;
+  line-height: 18px;
+}
+.dsbili-navlabel {
+  line-height: 13px;
+}
+/* 底部收起/展开按钮：展开时在导航最下面，收起后仍留一个可点的箭头 */
+.dsbili-navtoggle {
+  margin-top: auto;
+  flex: 0 0 auto;
+  width: 100%;
+  padding: 5px 0 4px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.5;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 16px;
+  font-family: inherit;
+}
+.dsbili-navtoggle:hover {
+  background: rgba(255, 255, 255, 0.07);
+  opacity: 0.95;
+}
+/* 收起状态：只留图标，隐藏文字标签 */
+.dsbili-nav[data-collapsed="1"] {
+  flex-basis: 32px;
+  padding-left: 2px;
+  padding-right: 2px;
+}
+.dsbili-nav[data-collapsed="1"] .dsbili-navlabel {
+  display: none;
+}
+.dsbili-nav[data-collapsed="1"] .dsbili-navbtn {
+  padding: 8px 0;
+}
+body:not([data-ds-dark-theme]) .dsbili-nav {
+  border-right-color: rgba(20, 30, 45, 0.1);
+  background: rgba(20, 30, 45, 0.025);
+}
+body:not([data-ds-dark-theme]) .dsbili-navbtn[data-active="1"] {
+  background: rgba(27, 79, 138, 0.12);
+  border-color: rgba(27, 79, 138, 0.3);
+  color: #1b4f8a;
+}
+
+.dsbili-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.dsbili-main > .dsbili-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  padding: 10px 14px 6px;
+  box-sizing: border-box;
+}
+
+/* 发现页：筛选固定，列表独立滚动（只有这一处内层滚动，避免整页滚动把筛选带走）。 */
+.dsbili-main > .dsbili-body > .dsbili-pane[data-tab="queue"][data-active="1"] {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+.dsbili-main > .dsbili-body > .dsbili-pane[data-tab="queue"] .dsbili-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+/* Header：标题 + 账号 + 关闭（账号收进标题栏，不再占内容高度） */
+.dsbili-head {
+  gap: 8px;
+}
+.dsbili-head-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.dsbili-head-logo {
+  font-size: 15px;
+  line-height: 1;
+}
+.dsbili-head-account {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  padding: 0;
+  gap: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+#dsbili-panel [hidden] {
+  display: none !important;
+}
+#dsbili-panel .dsbili-head-account {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  border-radius: 0;
+  flex-direction: row;
+}
+#dsbili-panel .dsbili-head-account .dsbili-account-row {
+  justify-content: flex-end;
+}
+#dsbili-panel #dsbili-refresh-btn {
+  flex: 0 0 34px;
+  min-width: 34px;
+  padding: 4px 2px;
+}
+.dsbili-head-account .dsbili-account-row {
+  gap: 5px;
+  min-height: 20px;
+  font-size: 11px;
+}
+.dsbili-head-account .dsbili-account-avatar {
+  width: 20px;
+  height: 20px;
+}
+.dsbili-head-account .dsbili-account-name {
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsbili-head-account .dsbili-account-login,
+.dsbili-head-account .dsbili-account-logout {
+  padding: 3px 6px;
+  font-size: 10.5px;
+}
+.dsbili-account-vip {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 9px;
+  line-height: 15px;
+  color: #fff;
+  background: #fb7299;
+  white-space: nowrap;
+}
+
+/* 选集折叠区（播放页） */
+.dsbili-episode-box {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(198, 220, 246, 0.1);
+  padding: 2px 6px 6px;
+}
+.dsbili-episode-box[hidden] {
+  display: none;
+}
+.dsbili-episode-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-family: inherit;
+}
+.dsbili-episode-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsbili-episode-arrow {
+  flex: 0 0 auto;
+  opacity: 0.6;
+  transition: transform 150ms ease;
+}
+.dsbili-episode-box[data-open="0"] .dsbili-episode-arrow {
+  transform: rotate(-90deg);
+}
+.dsbili-episode-box[data-open="0"] .dsbili-pages {
+  display: none;
+}
+
+/* 固定底部 Mini Player：非播放页显示 */
+.dsbili-miniplayer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0 7px;
+  border-bottom: 1px solid rgba(198, 220, 246, 0.12);
+}
+.dsbili-miniplayer[data-show="0"] {
+  display: none;
+}
+.dsbili-miniplay {
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 1px solid rgba(140, 200, 255, 0.35);
+  background: rgba(90, 160, 230, 0.2);
+  color: inherit;
+  cursor: pointer;
+  font-size: 11px;
+}
+.dsbili-miniinfo {
+  flex: 1 1 auto;
+  min-width: 0;
+  cursor: pointer;
+}
+.dsbili-minititle {
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsbili-minitime {
+  font-size: 10px;
+  opacity: 0.6;
+  font-variant-numeric: tabular-nums;
+}
+.dsbili-miniopen {
+  flex: 0 0 auto;
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+  cursor: pointer;
+  font-size: 10px;
+  font-family: inherit;
+}
+
+/* 右下角缩放手柄 */
+.dsbili-resize {
+  position: absolute;
+  z-index: 6;
+}
+/* 四边 */
+.dsbili-resize-n,
+.dsbili-resize-s {
+  left: 8px;
+  right: 8px;
+  height: 6px;
+  cursor: ns-resize;
+}
+.dsbili-resize-n {
+  top: 0;
+}
+.dsbili-resize-s {
+  bottom: 0;
+}
+.dsbili-resize-e,
+.dsbili-resize-w {
+  top: 8px;
+  bottom: 8px;
+  width: 6px;
+  cursor: ew-resize;
+}
+.dsbili-resize-e {
+  right: 0;
+}
+.dsbili-resize-w {
+  left: 0;
+}
+/* 四角 */
+.dsbili-resize-ne,
+.dsbili-resize-nw,
+.dsbili-resize-se,
+.dsbili-resize-sw {
+  width: 16px;
+  height: 16px;
+}
+.dsbili-resize-ne {
+  top: 0;
+  right: 0;
+  cursor: nesw-resize;
+}
+.dsbili-resize-nw {
+  top: 0;
+  left: 0;
+  cursor: nwse-resize;
+}
+.dsbili-resize-se {
+  right: 0;
+  bottom: 0;
+  cursor: nwse-resize;
+  background:
+    linear-gradient(135deg, transparent 0 45%, rgba(198, 220, 246, 0.4) 45% 52%, transparent 52%),
+    linear-gradient(135deg, transparent 0 65%, rgba(198, 220, 246, 0.28) 65% 72%, transparent 72%);
+}
+.dsbili-resize-sw {
+  left: 0;
+  bottom: 0;
+  cursor: nesw-resize;
+}
+#dsbili-panel[data-resizing="1"] {
+  /* 拖动边缘时别每帧重算 14px 毛玻璃，否则会非常卡 */
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+  contain: layout paint;
+  will-change: width, height, left, top;
+}
+#dsbili-panel[data-resizing="1"] * {
+  transition: none !important;
+}
+/* 掉帧时自动进入轻量缩放：大列表先隐藏，保证拖拽跟手 */
+#dsbili-panel[data-resizing-lite="1"] .dsbili-pages,
+#dsbili-panel[data-resizing-lite="1"] .dsbili-list {
+  display: none !important;
 }
 
 /* 面板布局：固定标题栏 + 可滚动内容区（真正的 header，不是 sticky 悬浮）。
@@ -293,6 +664,11 @@ body:not([data-ds-dark-theme]) #dsbili-launch {
 
 .dsbili-body > .dsbili-pane[data-active="1"] {
   display: flex;
+}
+/* 播放页内容比面板高时走滚动，不要让 flex 把每一行压扁（画质/选项被裁一半）；  */
+/* 需要吃剩余高度的选集框有自己的更高优先级规则。 */
+.dsbili-body > .dsbili-pane > * {
+  flex: 0 0 auto;
 }
 
 /* 标签栏：固定标题栏下方的一条，不随内容滚动 */
@@ -489,11 +865,13 @@ body:not([data-ds-dark-theme]) .dsbili-btn[data-on="1"] {
 
 .dsbili-btnrow {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
 .dsbili-btnrow > .dsbili-btn {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 44px;
   text-align: center;
 }
 
@@ -529,7 +907,8 @@ body:not([data-ds-dark-theme]) .dsbili-sort option {
 /* 分P选择器：多 P 视频时显示，成排小按钮滚动 */
 .dsbili-pages {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
+  align-content: flex-start;
   gap: 6px;
   flex-wrap: wrap;
   margin-top: 6px;
@@ -547,6 +926,32 @@ body:not([data-ds-dark-theme]) .dsbili-sort option {
 .dsbili-pages .dsbili-btn {
   min-width: 30px;
   padding: 4px 8px;
+}
+/* 普通视频分P：按钮直接显示 P1 · 标题；过长省略，避免把面板撑破 */
+.dsbili-page-btn[data-part] {
+  max-width: 100%;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+/* 选集超过 50 集时的翻页条 */
+.dsbili-episode-pager {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 2px;
+}
+.dsbili-episode-pager .dsbili-page-info {
+  flex: 1 1 auto;
+  text-align: center;
+  font-size: 10.5px;
+  opacity: 0.7;
+}
+.dsbili-episode-pager .dsbili-pager-btn {
+  flex: 0 0 auto;
+  padding: 3px 8px;
 }
 /* 超长篇剧（几千集）用紧凑「上一话/下一话/跳集」，不再渲染几千个按钮 */
 .dsbili-page-info {
@@ -579,11 +984,109 @@ body:not([data-ds-dark-theme]) .dsbili-page-jump {
   color: #fb7299;
   opacity: 0.85;
 }
+.dsbili-sections {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 6px;
+}
+/* 选集/花絮/合集共用的同级菜单：横向滚动，一次只显示一个 */
+.dsbili-sections.dsbili-episode-tabs {
+  flex: 0 0 auto;
+  min-height: 26px;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  max-height: none;
+  gap: 6px;
+  padding-bottom: 3px;
+}
+.dsbili-episode-box > .dsbili-pages:not(.dsbili-sections) {
+  min-height: 24px;
+}
+#dsbili-panel .dsbili-episode-box[data-open="1"] .dsbili-sections.dsbili-episode-tabs {
+  flex: 0 0 auto !important;
+  min-height: 26px;
+}
+#dsbili-panel .dsbili-episode-box[data-open="1"] > .dsbili-pages:not(.dsbili-sections) {
+  min-height: 24px !important;
+}
+#dsbili-panel .dsbili-episode-box[data-open="1"][data-fill="1"] {
+  min-height: 124px;
+}
+.dsbili-episode-tab {
+  flex: 0 0 auto;
+  padding: 3px 9px;
+  border-radius: 7px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.dsbili-episode-tab[data-on="1"] {
+  color: #7fc0ff;
+  border-color: rgba(125, 190, 255, 0.55);
+  background: rgba(80, 150, 230, 0.22);
+}
+.dsbili-episode-page-input {
+  width: 46px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  border: 1px solid rgba(198, 220, 246, 0.25);
+  background: rgba(255, 255, 255, 0.05);
+  color: inherit;
+  font-size: 10.5px;
+  text-align: center;
+}
+.dsbili-section-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  flex: 0 0 auto;
+}
+.dsbili-sections .dsbili-section-group .dsbili-section-head {
+  margin-left: 0;
+}
+.dsbili-sections .dsbili-section-toggle {
+  align-self: flex-start;
+}
 .dsbili-sections .dsbili-section-head:first-child {
   margin-left: 0;
 }
 .dsbili-sections .dsbili-section-btn {
   border-style: dashed;
+}
+/* 大分组（几百个花絮/预告）默认折叠，避免一次渲染上千按钮 */
+.dsbili-sections .dsbili-section-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border: 1px dashed rgba(251, 114, 153, 0.4);
+  border-radius: 6px;
+  background: rgba(251, 114, 153, 0.08);
+  color: #fb7299;
+  font-size: 11px;
+  cursor: pointer;
+}
+.dsbili-sections .dsbili-section-toggle::before {
+  content: "▸";
+  font-size: 9px;
+  transition: transform 150ms ease;
+}
+.dsbili-sections .dsbili-section-toggle[data-open="1"]::before {
+  transform: rotate(90deg);
+}
+.dsbili-section-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+}
+.dsbili-section-body[hidden] {
+  display: none;
 }
 
 /* 会员 / 付费 / 限免标记：用伪元素，不改变按钮 textContent（测试/读屏都干净） */
@@ -708,6 +1211,47 @@ body:not([data-ds-dark-theme]) .dsbili-account {
 /* 面板来源按钮一排放不下三个时折行仍整齐 */
 .dsbili-btnrow {
   flex-wrap: wrap;
+}
+
+/* 播放页高清行：状态在左，开关在右（不再占一整行按钮宽度） */
+.dsbili-hdrow {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.dsbili-hdrow .dsbili-rowhead {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.dsbili-hdrow .dsbili-btn {
+  flex: 0 0 auto;
+}
+
+/* 画质按钮一排：放不下就横向滚动，不换行（悬停可用滚轮左右滚） */
+#dsbili-panel .dsbili-hd-quality {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  flex: 0 0 auto;
+  min-height: 34px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  padding-bottom: 3px;
+  box-sizing: border-box;
+  scrollbar-width: thin;
+}
+#dsbili-panel .dsbili-hd-quality > .dsbili-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+/* 当前屏不支持 HDR 时：HDR 档用虚线+降透明度提示「能选但不建议」 */
+#dsbili-panel .dsbili-hd-quality > .dsbili-hd-btn[data-noHdr="1"] {
+  border-style: dashed;
+  opacity: 0.75;
 }
 
 /* 滑块行 */
@@ -932,6 +1476,9 @@ body:not([data-ds-dark-theme]) .dsbili-item:hover {
 .dsbili-item-pgc {
   align-items: flex-start;
 }
+.dsbili-item-cover-item {
+  align-items: flex-start;
+}
 .dsbili-item-cover {
   flex: 0 0 auto;
   width: 44px;
@@ -973,6 +1520,13 @@ body:not([data-ds-dark-theme]) .dsbili-item:hover {
   flex-direction: column;
   gap: 4px;
   margin-top: 4px;
+}
+.dsbili-pgcbar .dsbili-sort {
+  flex: 1 1 120px;
+  min-width: 120px;
+}
+.dsbili-pgcbar .dsbili-btn {
+  flex: 0 1 auto;
 }
 .dsbili-pgcbar[hidden] {
   display: none;
@@ -1383,4 +1937,308 @@ body:not([data-ds-dark-theme]) .dsbili-now-top:hover {
   flex: 1 1 auto;
   font-size: 11.5px;
   opacity: 0.65;
+}
+
+/* 覆盖排序：高清行横向布局（状态在左、开关在右） */
+#dsbili-panel .dsbili-row.dsbili-hdrow {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+#dsbili-panel .dsbili-row.dsbili-hdrow .dsbili-rowhead {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+#dsbili-panel .dsbili-row.dsbili-hdrow .dsbili-btn {
+  flex: 0 0 auto;
+}
+#dsbili-panel #dsbili-dm-btn {
+  flex: 0 1 120px;
+  min-width: 80px;
+}
+
+/* 倍速滑动条 + 上方刻度 */
+.dsbili-rate-ticks {
+  position: relative;
+  height: 14px;
+  margin: 1px 0 2px;
+  font-size: 10px;
+  opacity: 0.6;
+  font-variant-numeric: tabular-nums;
+}
+.dsbili-rate-tick {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  cursor: pointer;
+  padding: 0 2px;
+  white-space: nowrap;
+}
+.dsbili-rate-tick[data-edge="first"] {
+  transform: translateX(0);
+}
+.dsbili-rate-tick[data-edge="last"] {
+  transform: translateX(-100%);
+}
+.dsbili-rate-tick:hover {
+  opacity: 1;
+}
+.dsbili-rate-tick[data-on="1"] {
+  color: #7fc0ff;
+  opacity: 1;
+  font-weight: 600;
+}
+.dsbili-rate-range {
+  width: 100%;
+}
+
+/* 选集列表跟随窗口高度伸缩（不再是固定 64px 小框） */
+/* 播放页：选集展开时吃掉剩余高度，窗口越高显示越多集；溢出在选集内部滚动。 */
+.dsbili-main > .dsbili-body > .dsbili-pane[data-tab="play"][data-active="1"] {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+.dsbili-main > .dsbili-body > .dsbili-pane[data-tab="play"][data-active="1"] > .dsbili-episode-box[data-open="1"][data-fill="1"] {
+  flex: 1 1 auto;
+  min-height: 72px;
+  overflow: hidden;
+}
+#dsbili-panel .dsbili-episode-box[data-open="1"][data-fill="1"] .dsbili-pages:not(.dsbili-sections) {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+#dsbili-panel .dsbili-episode-box[data-open="1"] .dsbili-sections {
+  flex: 0 0 auto;
+  max-height: clamp(48px, 16vh, 200px);
+  overflow-y: auto;
+}
+/* 紧凑选集（>120 话）本身只占一行，剩余高度给下面的预告/花絮列表 */
+#dsbili-panel .dsbili-episode-box[data-open="1"][data-fill="1"] .dsbili-pages[data-compact="1"] {
+  flex: 0 0 auto;
+  max-height: none;
+  overflow: visible;
+}
+#dsbili-panel .dsbili-episode-box[data-open="1"][data-fill="1"] .dsbili-sections {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+/* UP 主合集/播放列表：和选集一样吃剩余高度 */
+#dsbili-panel .dsbili-episode-box[data-open="1"][data-fill="1"] .dsbili-collection {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+
+/* 设置页：自动跳过片头片尾 */
+.dsbili-skip-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.dsbili-skipnums {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-size: 10.5px;
+  opacity: 0.8;
+  margin-top: 2px;
+}
+.dsbili-skipnum-input {
+  width: 44px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  border: 1px solid rgba(198, 220, 246, 0.25);
+  background: rgba(255, 255, 255, 0.05);
+  color: inherit;
+  font-size: 10.5px;
+  text-align: center;
+}
+
+/* 进度条上的「跳过片头/片尾」标记：蓝=片头结束点，橙=片尾开始点 */
+.dsbili-skipmarks {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  pointer-events: none;
+}
+.dsbili-skipmark {
+  position: absolute;
+  top: -3px;
+  width: 2px;
+  height: 11px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: #5aa0e6;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.22);
+}
+.dsbili-skipmark-outro {
+  background: #ff9f43;
+}
+
+/* 播放页实时帧率（进度行右侧） */
+.dsbili-fps {
+  margin-left: 6px;
+  opacity: 0.55;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 跳过片头片尾的开关组：总开关 + 两个附加项，竖排 */
+.dsbili-skiptoggles {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  margin-top: 4px;
+}
+
+/* ── 设置页分组卡片：外观 / 播放 / 快捷操作 / 插件信息 ── */
+.dsbili-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(198, 220, 246, 0.1);
+}
+body:not([data-ds-dark-theme]) .dsbili-settings-section {
+  background: rgba(255, 255, 255, 0.55);
+  border-color: rgba(20, 30, 45, 0.12);
+}
+.dsbili-settings-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid rgba(198, 220, 246, 0.14);
+}
+body:not([data-ds-dark-theme]) .dsbili-settings-section-head {
+  border-bottom-color: rgba(20, 30, 45, 0.12);
+}
+.dsbili-settings-section-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  opacity: 0.92;
+}
+.dsbili-settings-section-hint {
+  font-size: 10px;
+  opacity: 0.55;
+}
+
+/* 设置项旁的「?」帮助图标：悬停 title 显示说明 */
+.dsbili-help {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin-left: 3px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  font-size: 10px;
+  line-height: 1;
+  opacity: 0.5;
+  cursor: help;
+  user-select: none;
+}
+.dsbili-help:hover {
+  opacity: 0.95;
+}
+
+/* 跳过片头片尾设置 */
+.dsbili-skip-top {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.dsbili-skip-master {
+  font-weight: 600;
+}
+.dsbili-skipopts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding-left: 17px;
+}
+.dsbili-skipcustom {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-left: 17px;
+}
+.dsbili-skiprowline {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  opacity: 0.88;
+}
+.dsbili-skiprowline .dsbili-skip-label {
+  font-size: 11px;
+}
+.dsbili-skipunit {
+  opacity: 0.7;
+}
+.dsbili-skipadd-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin-left: 1px;
+  border-radius: 50%;
+  border: 1px solid rgba(198, 220, 246, 0.28);
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.dsbili-skipadd-btn:hover {
+  background: rgba(90, 160, 230, 0.28);
+}
+
+/* ── DOM 弹幕层：每条弹幕一个 span，只做 transform 动画（合成器线程按显示刷新推进） ── */
+.dsbili-dmlayer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: hidden;
+  pointer-events: none;
+  contain: layout style paint;
+}
+.dsbili-dm {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  white-space: nowrap;
+  font-weight: 400;
+  font-family: 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif;
+  text-shadow:
+    1px 0 1px rgba(0, 0, 0, 0.55),
+    -1px 0 1px rgba(0, 0, 0, 0.55),
+    0 1px 1px rgba(0, 0, 0, 0.55),
+    0 -1px 1px rgba(0, 0, 0, 0.55);
+  will-change: transform;
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+  pointer-events: none;
+  user-select: none;
 }

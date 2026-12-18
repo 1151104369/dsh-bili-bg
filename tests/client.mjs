@@ -145,6 +145,7 @@ function makeDocument() {
 const document = makeDocument()
 // 记录 POST /download 的 body，用来断言「按当前播放画质下载」请求字段。
 const downloadBodies = []
+const reportBodies = []
 const openedUrls = []
 let ffmpegInstallCalls = 0
 const openCalls = []
@@ -206,8 +207,32 @@ function stubFetch(url, opts) {
   } else if (u.includes('/state')) {
     if (opts && opts.method === 'POST') payload = { ok: true }
     else payload = { ok: true, state: {} }
+  } else if (u.includes('/report')) {
+    try {
+      reportBodies.push(JSON.parse(String((opts && opts.body) || '{}')))
+    } catch {
+      reportBodies.push({})
+    }
+    payload = { ok: true }
   } else if (u.includes('/play')) {
-    payload = { ok: true, bvid: 'BV1GJ411x7h7', title: '测试视频', src: '/dsh-bili/media?bvid=BV1GJ411x7h7&cid=1', duration: 100, quality: 64, owner: 'o' }
+    payload = {
+      ok: true,
+      bvid: 'BV1GJ411x7h7',
+      title: '测试视频',
+      src: '/dsh-bili/media?bvid=BV1GJ411x7h7&cid=1',
+      duration: 100,
+      quality: 64,
+      owner: 'o',
+      season: {
+        id: 99,
+        title: '测试合集',
+        count: 2,
+        episodes: [
+          { bvid: 'BV1GJ411x7h7', cid: 1, title: '合集第一集', duration: 100, page: 1 },
+          { bvid: 'BV1C2', cid: 2, title: '合集第二集', duration: 120, page: 1 },
+        ],
+      },
+    }
   } else if (u.includes('/queue')) {
     payload = { ok: true, list: [{ bvid: 'BV1', title: 'a' }, { bvid: 'BV2', title: 'b' }] }
   }
@@ -237,6 +262,7 @@ const window = {
     media: '/dsh-bili/media',
     queue: '/dsh-bili/queue',
     state: '/dsh-bili/state',
+    report: '/dsh-bili/report',
     auth: {
       create: '/dsh-bili/auth/qr',
       image: '/dsh-bili/auth/qr',
@@ -331,6 +357,27 @@ function ok(name, cond, extra) {
     console.error('FAIL', name, extra === undefined ? '' : JSON.stringify(extra))
     process.exitCode = 1
   }
+}
+
+// ── UP 主合集/播放列表（view.ugc_season）：单 P 视频也要显示合集按钮 ──
+{
+  const collBtns = []
+  ;(function walk(n) {
+    if (!n) return
+    if (String(n.className || '').indexOf('dsbili-collection-btn') !== -1) collBtns.push(n)
+    for (const c of n.children || []) walk(c)
+  })(document.body)
+  const collSummary = findByClass(document.body, 'dsbili-episode-summary')
+  ok(
+    'BV ugc_season renders collection list',
+    collBtns.length === 2 && !!collSummary && String(collSummary.textContent).includes('测试合集'),
+    { n: collBtns.length, summary: collSummary && collSummary.textContent },
+  )
+  ok('collection active item is current video', !!collBtns[0] && collBtns[0].getAttribute('data-on') === '1')
+  ok(
+    'collection list fills available height',
+    findByClass(document.body, 'dsbili-episode-box').getAttribute('data-fill') === '1',
+  )
 }
 
 // ── PGC 离线纯函数：输入解析 / 毫秒时长 / 试看判定 / 错误码文案 ──
@@ -429,10 +476,22 @@ const progress = findById(document.body, 'dsbili-progress')
 ok('seekable progress bar built', !!progress && progress.type === 'range')
 
 // 清屏模式：给 html 挂属性，CSS 只隐藏 centerCol
+const clearBeforeSurface = api.state.surface
+const clearBeforeVeil = api.state.veil
 api.clear()
 ok('clear mode sets html attr', document.documentElement.getAttribute('data-dsbili-clear') === 'on')
+ok(
+  'clear mode zeroes surface opacity and veil',
+  api.state.surface === 0 && api.state.veil === 0,
+  { surface: api.state.surface, veil: api.state.veil },
+)
 api.clear()
 ok('clear mode off again', document.documentElement.getAttribute('data-dsbili-clear') === null)
+ok(
+  'leaving clear mode restores surface and veil',
+  api.state.surface === clearBeforeSurface && api.state.veil === clearBeforeVeil,
+  { surface: api.state.surface, veil: api.state.veil, before: [clearBeforeSurface, clearBeforeVeil] },
+)
 
 // ── 队列列表渲染回归 ──
 // 曾因面板 flex-shrink 把列表压扁导致"列表消失"；这里断言加载队列后列表条目确实渲染出来。
@@ -445,7 +504,27 @@ ok('queue list rows have index+title', !!listEl && (listEl.children[0].children 
 // 面板结构回归：固定标题栏 + 顶部常驻（账号/视频详情）+ 标签页 + 可滚动内容 + 固定底部。
 const scrollBody = findByClass(document.body, 'dsbili-body')
 ok('panel has fixed header outside scroll body', !!scrollBody && !scrollBody.children.some((c) => c.className === 'dsbili-head'))
-ok('panel has fixed tabs outside scroll body', !!findByClass(document.body, 'dsbili-tabs'))
+ok('panel has fixed nav outside scroll body', !!findByClass(document.body, 'dsbili-nav') && !findByClass(scrollBody, 'dsbili-nav'))
+const navRoot = findByClass(document.body, 'dsbili-nav')
+const navBtns = (navRoot.children || []).filter((c) => String(c.className || '').indexOf('dsbili-navbtn') !== -1)
+ok('nav has four entries', navBtns.length === 4)
+ok(
+  'nav labels play/discover/download/settings',
+  navBtns
+    .map((b) => (b.children || []).map((c) => String(c.textContent)).join(''))
+    .join('|') === '▶播放|🧭发现|⬇下载|⚙设置',
+  navBtns.map((b) => (b.children || []).map((c) => c.textContent).join('')),
+)
+{
+  const navToggle = findByClass(document.body, 'dsbili-navtoggle')
+  ok('nav has collapse toggle and starts expanded', !!navToggle && navRoot.getAttribute('data-collapsed') === '0')
+  if (navToggle) {
+    navToggle.emit('click')
+    ok('nav collapses to icons only', navRoot.getAttribute('data-collapsed') === '1' && api.state.navCollapsed === true)
+    navToggle.emit('click')
+    ok('nav expands back', navRoot.getAttribute('data-collapsed') === '0' && api.state.navCollapsed === false)
+  }
+}
 const tabDefs = ['play', 'queue', 'download', 'settings']
 const paneOf = (id) => (scrollBody ? scrollBody.children.find((c) => c.getAttribute && c.getAttribute('data-tab') === id) : null)
 const tabCount = (scrollBody ? scrollBody.children.filter((c) => String(c.className || '').indexOf('dsbili-pane') !== -1) : []).length
@@ -453,11 +532,29 @@ ok('four tab panes built', tabCount === 4, tabCount)
 ok('account tab removed', !paneOf('account'))
 ok('default tab is play', api.state.tab === 'play' && paneOf('play').getAttribute('data-active') === '1', api.state.tab)
 
-// 顶部常驻：账号 + 视频详情（不在标签页里）；视频详情可点击打开浏览器
-const topArea = findByClass(document.body, 'dsbili-top')
-ok('top area holds account + video detail', !!topArea && !!findById(topArea, 'dsbili-account') && !!findByClass(topArea, 'dsbili-now-top'))
-// 账号与视频信息之间有分隔线 + 视频卡片有「正在播放」小标签（视觉上区分开）
-ok('account and video detail visually separated', !!findByClass(topArea, 'dsbili-top-sep'))
+// 新 Shell：账号在 Header，当前媒体卡 + 选集在播放页，不再占顶部常驻区。
+const headEl = findByClass(document.body, 'dsbili-head')
+ok('header holds account', !!headEl && !!findById(headEl, 'dsbili-account'))
+const playPaneEl = paneOf('play')
+ok(
+  'play pane holds video detail + collapsible episode box',
+  !!playPaneEl && !!findByClass(playPaneEl, 'dsbili-now-top') && !!findByClass(playPaneEl, 'dsbili-episode-box'),
+)
+ok(
+  'account and video detail separated by shell views',
+  !!headEl && !findByClass(headEl, 'dsbili-now-top') && !!playPaneEl && !findById(playPaneEl, 'dsbili-account'),
+)
+ok('panel has resize handle', !!findByClass(document.body, 'dsbili-resize'))
+{
+  const resizeDirs = []
+  ;(function walk(n) {
+    if (!n) return
+    if (String(n.className || '').indexOf('dsbili-resize-') !== -1) resizeDirs.push(n.getAttribute('data-dir'))
+    for (const c of n.children || []) walk(c)
+  })(document.body)
+  ok('panel resizes from all 8 directions', ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].every((d) => resizeDirs.indexOf(d) !== -1), resizeDirs)
+}
+ok('mini player built for non-play views', !!findById(document.body, 'dsbili-miniplayer'))
 const nowLabelEl = findByClass(document.body, 'dsbili-now-label')
 ok('video detail card has playing label', !!nowLabelEl && String(nowLabelEl.textContent) === '正在播放', nowLabelEl && nowLabelEl.textContent)
 const nowTop = findByClass(document.body, 'dsbili-now-top')
@@ -482,7 +579,7 @@ const settingsPane = paneOf('settings')
 const queuePane = paneOf('queue')
 ok('play pane has volume', !!playPane && hasText(playPane, '音量'))
 ok('settings pane has opacity/veil', !!settingsPane && hasText(settingsPane, '界面不透明度') && hasText(settingsPane, '蒙版浓度'))
-ok('queue pane has source switcher + list', !!queuePane && hasText(queuePane, '首页推荐'))
+ok('queue pane has source switcher + list', !!queuePane && hasText(queuePane, '推荐'))
 // 播放页顺序：控制按钮(暂停/上一支/下一支) 在进度条**上面**；音量滑动条在进度条下面
 const playKids = playPane ? playPane.children : []
 const hasDescendantId = (node, id) => {
@@ -508,14 +605,18 @@ const settingsClear = findById(document.body, 'dsbili-settings-clear')
 ok('settings pane has clear-screen button', !!settingsClear && hasTextIncluding(settingsPane, '清屏'), settingsClear && settingsClear.textContent)
 // 来源切换紧邻列表（同一标签页内，来源在上、列表在下）
 const queueKids = queuePane ? queuePane.children : []
-const qIdxSource = queueKids.findIndex((c) => (c.children || []).some((x) => hasText(x, '首页推荐')))
+const qIdxSource = queueKids.findIndex((c) => (c.children || []).some((x) => hasText(x, '推荐')))
 const qIdxList = queueKids.findIndex((c) => String(c.className || '').split(/\s+/).indexOf('dsbili-list') !== -1)
 ok('layout: source switcher right above list', qIdxSource >= 0 && qIdxList > qIdxSource, { qIdxSource, qIdxList })
 // 切标签：只有目标页 active
 api.tab('queue')
 ok('tab switch marks only queue active', paneOf('queue').getAttribute('data-active') === '1' && paneOf('play').getAttribute('data-active') === '0')
 ok('tab state remembered', api.state.tab === 'queue', api.state.tab)
+const miniEl = findById(document.body, 'dsbili-miniplayer')
+ok('mini player appears on non-play view', !!miniEl && miniEl.getAttribute('data-show') === '1')
 api.tab('play')
+ok('mini player hidden on play view', !!miniEl && miniEl.getAttribute('data-show') === '0')
+ok('panel default width applied', String(panel.style.width) === '420px', panel.style.width)
 ok('status lives in fixed footer', !!findByClass(document.body, 'dsbili-footer') && !!findByClass(document.body, 'dsbili-status'))
 ok('panel draggable title (cursor move class present)', !!findByClass(document.body, 'dsbili-head'))
 
@@ -564,7 +665,27 @@ ok('loop on turns carousel off (mutually exclusive)', api.state.loop === true &&
 })
 const carouselBtnEl = findByText(document.body, '🔁 列表连播')
 ok('carousel button labelled 列表连播', !!carouselBtnEl)
-ok('refresh button labelled 刷新列表', !!findByText(document.body, '🔄 刷新列表'))
+const dmBtnEl = findById(document.body, 'dsbili-dm-btn')
+ok(
+  'danmaku + carousel + loop share one button row',
+  !!dmBtnEl && !!dmBtnEl.parentNode && (dmBtnEl.parentNode.children || []).length === 3,
+  dmBtnEl && dmBtnEl.parentNode && dmBtnEl.parentNode.children.map((b) => b.textContent),
+)
+const rateRangeEl = findByClass(document.body, 'dsbili-rate-range')
+ok('rate slider built with current value', !!rateRangeEl && Number(rateRangeEl.value) === 1, rateRangeEl && rateRangeEl.value)
+if (rateRangeEl) {
+  rateRangeEl.value = '1.5'
+  rateRangeEl.emit('input')
+  await new Promise((r) => setTimeout(r, 10))
+  ok('rate slider updates playback rate', Number(api.state.rate) === 1.5, api.state.rate)
+  ok(
+    'rate tick marks sync active state',
+    (findByClass(document.body, 'dsbili-rate-ticks').children || []).some(
+      (t) => t.getAttribute('data-rate') === '1.5' && t.getAttribute('data-on') === '1',
+    ),
+  )
+}
+ok('refresh button labelled 刷新列表', !!findById(document.body, 'dsbili-refresh-btn'))
 
 // 下载状态行要显示「大小 / 总大小」（以及后续轮询的速度）。
 api.download()
@@ -626,13 +747,13 @@ ok('account shows QR login when logged out', !!findByClass(document.body, 'dsbil
 const accState = findByClass(document.body, 'dsbili-account-state')
 ok('logged-out shows 未登录 on the left', !!accState && String(accState.textContent) === '未登录', accState && accState.textContent)
 ok('login button labelled 扫码登录', !!findByText(document.body, '扫码登录'))
-ok('feed source button present', !!findByText(document.body, '首页推荐'))
+ok('feed source button present', !!findById(document.body, 'dsbili-src-feed'))
 
-// 来源按钮顺序：首页推荐 → 热门 → 排行榜
-const sourceRow = (queuePane ? queuePane.children : []).find((c) => (c.children || []).some((x) => x.textContent === '首页推荐'))
+// 来源按钮顺序：推荐 → 热门 → 排行 → 番剧 → 宅舞
+const sourceRow = (queuePane ? queuePane.children : []).find((c) => (c.children || []).some((x) => x.textContent === '推荐'))
 if (sourceRow) {
   const order = sourceRow.children.map((b) => b.textContent)
-  ok('source order: feed before popular', order.indexOf('首页推荐') < order.indexOf('热门'), order)
+  ok('source order: feed before popular', order.indexOf('推荐') < order.indexOf('热门'), order)
 }
 
 // 点“二维码登录”→ 显示二维码 + 状态
@@ -644,7 +765,7 @@ ok('qr status text shown', !!findByClass(document.body, 'dsbili-qr-status'))
 if (api.auth && api.auth.stopQr) api.auth.stopQr()
 
 // 登录成功 → 头像 + 昵称 + 退出按钮；未登录按钮隐藏
-authState = { loggedIn: true, account: { uname: '阿B测试', mid: 7, face: 'http://x/face.png' } }
+authState = { loggedIn: true, account: { uname: '阿B测试', mid: 7, face: 'http://x/face.png', vip: true, vipLabel: '大会员' } }
 if (api.auth && api.auth.refresh) api.auth.refresh()
 await new Promise((r) => setTimeout(r, 40))
 const accName = findByClass(document.body, 'dsbili-account-name')
@@ -652,10 +773,30 @@ ok('account shows nickname', !!accName && accName.textContent === '阿B测试')
 ok('default source switches to feed when logged in', api.state.source === 'feed', api.state.source)
 const accAvatar = findByClass(document.body, 'dsbili-account-avatar')
 ok('account shows avatar', !!accAvatar && accAvatar.src === 'http://x/face.png')
+const accVip = findByClass(document.body, 'dsbili-account-vip')
+ok('account shows VIP badge', !!accVip && String(accVip.textContent) === '大会员', accVip && accVip.textContent)
 ok('account hides login button when logged in', !findByClass(document.body, 'dsbili-account-login'))
 ok('account shows logout button', !!findByClass(document.body, 'dsbili-account-logout'))
 ok('logout button labelled 退出登录', !!findByText(document.body, '退出登录'))
 ok('logged-in no 未登录 text', !findByClass(document.body, 'dsbili-account-state'))
+
+// 观看进度上报到 B 站账号（心跳）
+{
+  const hv = findById(document.body, 'dsbili-video')
+  if (hv) hv.currentTime = 37
+  if (api.state.current) api.state.current.cid = 1
+  api.state.playing = true
+  api.endCheck()
+  await new Promise((r) => setTimeout(r, 40))
+  const hb = reportBodies[reportBodies.length - 1]
+  ok(
+    'playback progress heartbeat sent to account',
+    !!hb && hb.cid === 1 && hb.bvid === 'BV1GJ411x7h7' && hb.playedTime === 37 && hb.duration === 100,
+    hb,
+  )
+  ok('report result recorded in state', !!api.state.report && api.state.report.ok === true, api.state.report)
+  api.state.playing = false
+}
 
 // 退出 → 回到未登录视图
 if (api.auth && api.auth.logout) api.auth.logout()
@@ -687,6 +828,10 @@ function recoverFetch(url, opts) {
               resume: true,
               // 音量也要跨重启恢复（曾出现重启后变最大音量）
               volume: 0.35,
+              // 跳过片头片尾设置也要跨重启恢复，并且控件要显示成恢复后的值
+              skipIntro: true,
+              skipIntroSec: 120,
+              skipOutroSec: 45,
             },
           }
   } else if (u.includes('/play')) {
@@ -733,6 +878,27 @@ ok('restored video loads its src', !!recoverVideo && String(recoverVideo.src).in
 ok('restored video stays paused (not autoplayed)', !!recoverVideo && recoverVideo.paused === true && recoverApi.state.playing === false)
 ok('restored volume applied to video element', !!recoverVideo && Math.abs(recoverVideo.volume - 0.35) < 0.001, recoverVideo && recoverVideo.volume)
 ok('restored video records resume position', recoverApi.state.pendingSeek === null || recoverApi.state.pendingSeek === 42)
+{
+  const recoverSkipToggle = findById(recoverDoc.body, 'dsbili-skip-toggle')
+  const recoverSkipAdToggle = findById(recoverDoc.body, 'dsbili-skip-ad-toggle')
+  const recoverSkipRecToggle = findById(recoverDoc.body, 'dsbili-skip-rec-toggle')
+  const recoverSkipIntro = findById(recoverDoc.body, 'dsbili-skip-intro')
+  ok(
+    'skip settings restored into UI after restart',
+    !!recoverSkipToggle &&
+      recoverSkipToggle.checked === true &&
+      !!recoverSkipIntro &&
+      String(recoverSkipIntro.value) === '120' &&
+      recoverApi.state.skipIntroSec === 120 &&
+      recoverApi.state.skipAd === true &&
+      recoverApi.state.skipRec === true &&
+      !!recoverSkipAdToggle &&
+      recoverSkipAdToggle.checked === true &&
+      !!recoverSkipRecToggle &&
+      recoverSkipRecToggle.checked === true,
+    { checked: recoverSkipToggle && recoverSkipToggle.checked, intro: recoverSkipIntro && recoverSkipIntro.value },
+  )
+}
 // 专注模式重启恢复：状态保持 + 背景层仍是隐藏的（data-idle=1），不会把画面亮出来
 ok('focus mode restored after restart', recoverApi.state.focusOff === true)
 const recoverBackdrop = findById(recoverDoc.body, 'dsbili-backdrop')
@@ -839,12 +1005,31 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
           mk(9, 16, 360, 'hvc1.1.6.L120.90'),
           mk(10, 16, 360, 'avc1.640033'),
           mk(11, 16, 360, 'av01.0.08M.08'),
+          // 同高度但不同 qn：1080P 高码率(112) 与 1080P 高清(80) 都应各占一个按钮。
+          mk(12, 112, 1080, 'avc1.640032'),
+          mk(13, 112, 1080, 'hvc1.1.6.L150.90'),
+          mk(14, 112, 1080, 'av01.0.08M.08'),
+          // 4K 轨（用于验证高分轨失败时先退 1080P 档）
+          mk(15, 120, 2160, 'avc1.640033'),
+          mk(16, 120, 2160, 'hvc1.1.6.L153.90'),
+          mk(17, 120, 2160, 'av01.0.12M.08'),
+          // HDR 轨（qn 125）：没有 matchMedia 视为非 HDR 环境
+          mk(18, 125, 2160, 'hvc1.2.4.L153.90'),
         ],
         audioTracks: [
           { index: 0, id: 30232, codecs: 'mp4a.40.2', mimeType: 'audio/mp4', media: '/dsh-bili/media?bvid=BV1HDTEST&cid=1&kind=audio&idx=0&qn=80' },
           { index: 1, id: 30280, codecs: 'mp4a.40.2', mimeType: 'audio/mp4', media: '/dsh-bili/media?bvid=BV1HDTEST&cid=1&kind=audio&idx=1&qn=80' },
         ],
         dash: { defaultVideoIndex: 0, defaultAudioIndex: 0 },
+        supportFormats: [
+          { quality: 125, new_description: 'HDR 真彩' },
+          { quality: 120, new_description: '4K 超高清' },
+          { quality: 112, new_description: '1080P 高码率' },
+          { quality: 80, new_description: '1080P 高清' },
+          { quality: 64, new_description: '720P 准高清' },
+          { quality: 32, new_description: '480P 标清' },
+          { quality: 16, new_description: '360P 流畅' },
+        ],
       }
       }
     }
@@ -937,9 +1122,28 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
     if (String(elNode.className || '').indexOf('dsbili-hd-btn') !== -1 && elNode !== hdBtnEl) btnsOfWrap.push(elNode)
     for (const c of elNode.children || []) collect(c)
   })(hdDoc.body)
-  ok('quality buttons deduped to one per height (4)', btnsOfWrap.length === 4, btnsOfWrap.map((b) => b.textContent))
-  ok('deduped quality buttons ordered high→low', btnsOfWrap.map((b) => b.textContent).join(',') === '1080P,720P,480P,360P', btnsOfWrap.map((b) => b.textContent))
-  ok('default quality is 1080P (idx 0)', btnsOfWrap[0] && btnsOfWrap[0].getAttribute('data-on') === '1', btnsOfWrap[0] && btnsOfWrap[0].getAttribute('data-on'))
+  ok('quality buttons deduped per qn, not per height (7)', btnsOfWrap.length === 7, btnsOfWrap.map((b) => b.textContent))
+  ok(
+    'same-height high-bitrate and standard 1080P are separate buttons with official labels',
+    btnsOfWrap.map((b) => b.textContent).join(',') === 'HDR 真彩,4K 超高清,1080P 高码率,1080P 高清,720P 准高清,480P 标清,360P 流畅',
+    btnsOfWrap.map((b) => b.textContent),
+  )
+  ok(
+    'default quality is the track at idx 0 (1080P)',
+    !!btnsOfWrap.find((b) => b.getAttribute('data-index') === '0' && b.getAttribute('data-on') === '1'),
+    btnsOfWrap.map((b) => [b.getAttribute('data-index'), b.getAttribute('data-on')]),
+  )
+  {
+    const qWrapNode = btnsOfWrap[0] && btnsOfWrap[0].parentNode
+    let prevented = false
+    if (qWrapNode) {
+      qWrapNode.scrollWidth = 500
+      qWrapNode.clientWidth = 160
+      qWrapNode.scrollLeft = 0
+      qWrapNode.emit('wheel', { deltaY: 90, deltaX: 0, preventDefault: () => { prevented = true } })
+    }
+    ok('quality strip wheel scrolls horizontally', !!qWrapNode && qWrapNode.scrollLeft === 90 && prevented, qWrapNode && qWrapNode.scrollLeft)
+  }
   // 高清播放中下载 → 请求应带 mode=hd、当前高度与分轨索引（宿主据此下 1080p DASH）
   downloadBodies.length = 0
   hdApi.download()
@@ -955,6 +1159,86 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
       hdDlBody.quality.qn === 80,
     hdDlBody && hdDlBody.quality,
   )
+  // 画质偏好持久化：选 1080P 高码率后记住 qn=112，重新加载同一视频仍选它。
+  {
+    const highRateBtn = btnsOfWrap.find((b) => b.textContent === '1080P 高码率')
+    if (highRateBtn) {
+      highRateBtn.emit('click')
+      await new Promise((r) => setTimeout(r, 60))
+    }
+    ok(
+      'choosing a quality persists preferred qn',
+      hdApi.state.preferredQn === 112 && Number(hdApi.state.dashVideoIndex) === 12,
+      { pref: hdApi.state.preferredQn, index: hdApi.state.dashVideoIndex },
+    )
+    hdApi.play('BV1HDTEST')
+    await new Promise((r) => setTimeout(r, 160))
+    ok(
+      'preferred quality survives reload',
+      Number(hdApi.state.dashVideoIndex) === 12 && hdApi.state.preferredQn === 112,
+      { pref: hdApi.state.preferredQn, index: hdApi.state.dashVideoIndex },
+    )
+    hdApi.state.preferredQn = 0
+  }
+  // 4K 轨失败 → 先退到 1080P 档，而不是直接掉到 720p 单文件。
+  {
+    const pickHdBtn = (index) => {
+      let found = null
+      ;(function walk(n) {
+        if (!n) return
+        if (String(n.className || '').indexOf('dsbili-hd-btn') !== -1 && n.getAttribute('data-index') === String(index)) {
+          found = n
+        }
+        for (const c of n.children || []) walk(c)
+      })(hdDoc.body)
+      return found
+    }
+    const fourKBtn = pickHdBtn(15)
+    ok('4K quality button rendered with official label', !!fourKBtn && fourKBtn.textContent === '4K 超高清', fourKBtn && fourKBtn.textContent)
+    if (fourKBtn) {
+      fourKBtn.emit('click')
+      await new Promise((r) => setTimeout(r, 80))
+      ok('4K selection applies video track index 15', Number(hdApi.state.dashVideoIndex) === 15, hdApi.state.dashVideoIndex)
+      const lastDash = dashOpts[dashOpts.length - 1]
+      if (lastDash && typeof lastDash.onFallback === 'function') lastDash.onFallback('模拟 4K 初始化超时')
+      await new Promise((r) => setTimeout(r, 160))
+      ok(
+        '4K failure falls back to 1080P quality, not 720p single file',
+        Number(hdApi.state.dashVideoIndex) === 12 && hdApi.state.preferredQn === 112 && hdApi.state.hdEffective === true,
+        { i: hdApi.state.dashVideoIndex, pref: hdApi.state.preferredQn, effective: hdApi.state.hdEffective },
+      )
+    }
+  }
+  // HDR 能力检测（无 matchMedia → 非 HDR 环境）：
+  // 1) HDR 按钮带警示样式；2) 不会自动跟随已保存的 HDR 偏好（避免 SDR 屏上发灰）。
+  {
+    const pickHdBtnByIndex = (index) => {
+      let found = null
+      ;(function walk(n) {
+        if (!n) return
+        if (String(n.className || '').indexOf('dsbili-hd-btn') !== -1 && n.getAttribute('data-index') === String(index)) {
+          found = n
+        }
+        for (const c of n.children || []) walk(c)
+      })(hdDoc.body)
+      return found
+    }
+    const hdrBtnNode = pickHdBtnByIndex(18)
+    ok(
+      'HDR button is marked HDR and warns on non-HDR display',
+      !!hdrBtnNode && hdrBtnNode.getAttribute('data-hdr') === '1' && hdrBtnNode.getAttribute('data-noHdr') === '1',
+      hdrBtnNode && hdrBtnNode.getAttribute('title'),
+    )
+    hdApi.state.preferredQn = 125
+    hdApi.play('BV1HDTEST')
+    await new Promise((r) => setTimeout(r, 160))
+    ok(
+      'HDR preference is not auto-applied on SDR display',
+      Number(hdApi.state.dashVideoIndex) !== 18,
+      hdApi.state.dashVideoIndex,
+    )
+    hdApi.state.preferredQn = 0
+  }
   // 关闭高清（登录态）→ 锁 720P 档继续走 DASH/MSE：单文件经 dsh-app 转发层没有
   // Range 语义（seekable 恒空，拖进度/续播位置都会被钳到 0），不再回退单文件。
   playerCalls.length = 0
@@ -1482,6 +1766,7 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
       media: '/dsh-bili/media',
       queue: '/dsh-bili/queue',
       state: '/dsh-bili/state',
+      report: '/dsh-bili/report',
       auth: { create: '/dsh-bili/auth/qr', image: '/dsh-bili/auth/qr', poll: '/dsh-bili/auth/poll', status: '/dsh-bili/auth/status', logout: '/dsh-bili/auth/logout' },
       download: { create: '/dsh-bili/download', status: '/dsh-bili/download', list: '/dsh-bili/downloads' },
       ffmpeg: { status: '/dsh-bili/ffmpeg', install: '/dsh-bili/ffmpeg/install' },
@@ -1519,7 +1804,21 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   ok('pid defaults to 1', feat.state.pid === 1)
   const pageBtns = collectByClass(doc.body, 'dsbili-page-btn')
   ok('renders 2 page buttons for multipage video', pageBtns.length === 2, pageBtns.length)
+  ok(
+    'page buttons show P number + part title',
+    !!pageBtns[0] && String(pageBtns[0].textContent).indexOf('P1') === 0 && String(pageBtns[0].textContent).includes('第一P'),
+    pageBtns[0] && pageBtns[0].textContent,
+  )
   ok('page 1 marked active by default', !!pageBtns[0] && pageBtns[0].getAttribute('data-on') === '1')
+  const epBox = findByClass(doc.body, 'dsbili-episode-box')
+  const epHead = findById(doc.body, 'dsbili-episode-head')
+  ok('episode selector lives in collapsible box', !!epBox && !!epHead && epBox.getAttribute('data-open') === '0')
+  if (epHead) {
+    epHead.emit('click')
+    ok('episode box expands on click', epBox.getAttribute('data-open') === '1')
+    epHead.emit('click')
+    ok('episode box collapses again', epBox.getAttribute('data-open') === '0')
+  }
   ok('play request carries p=1', playCalls.some((u) => /[?&]p=1/.test(u)), playCalls[playCalls.length - 1])
 
   // ①' 分P 自动续播（回归：P1 播完曾直接跳到列表下一支）
@@ -1695,7 +1994,7 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
     for (const c of n.children || []) walk(c)
   })(document.body)
   ok('dance region button removed', !allBtns.find((b) => String(b.textContent) === '舞蹈区'))
-  const danceUpBtn = allBtns.find((b) => String(b.textContent) === '宅舞区')
+  const danceUpBtn = findById(document.body, 'dsbili-src-danceup')
   ok('宅舞区 source button exists', !!danceUpBtn)
   if (danceUpBtn) {
     danceUpBtn.emit('click')
@@ -1965,23 +2264,35 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   }
   const pgcPageBtns = collectByClass(pgcDoc.body, 'dsbili-page-btn')
   ok('pgc episode list rendered as 第N话', pgcPageBtns.length === 3 && pgcPageBtns[0].textContent === '第1话' && pgcPageBtns[1].textContent === '第2话', pgcPageBtns.map((b) => b.textContent))
+  ok(
+    'normal episode grid fills available height',
+    findByClass(pgcDoc.body, 'dsbili-episode-box').getAttribute('data-fill') === '1',
+  )
   ok('pgc episode title carries long_title', !!pgcPageBtns[0] && String(pgcPageBtns[0].getAttribute('title')).includes('试炼'), pgcPageBtns[0] && pgcPageBtns[0].getAttribute('title'))
   ok(
     'pgc member episode marked with badge',
     !!pgcPageBtns[1] && pgcPageBtns[1].getAttribute('data-badge') === '会员' && !pgcPageBtns[0].hasAttribute('data-badge'),
     pgcPageBtns.map((b) => b.getAttribute('data-badge')),
   )
-  const pgcSectionBtns = collectByClass(pgcDoc.body, 'dsbili-section-btn')
-  const pgcSectionHeads = collectByClass(pgcDoc.body, 'dsbili-section-head')
+  const pgcEpisodeTabs = collectByClass(pgcDoc.body, 'dsbili-episode-tab')
+  const sectionTabs = pgcEpisodeTabs.filter((t) => /^sec:/.test(String(t.getAttribute('data-tab') || '')))
   ok(
-    'pgc trailers rendered in section row',
-    pgcSectionBtns.length === 3 &&
-      pgcSectionBtns[0].textContent === 'PV' &&
-      pgcSectionBtns[1].textContent === 'OP' &&
-      pgcSectionHeads.length === 2 &&
-      pgcSectionHeads[0].textContent === '预告其他' &&
-      pgcSectionHeads[1].textContent === '预告/花絮',
-    { btns: pgcSectionBtns.map((b) => b.textContent), heads: pgcSectionHeads.map((h) => h.textContent) },
+    'pgc trailers are same-level tabs',
+    sectionTabs.length === 2 &&
+      String(sectionTabs[0].textContent).indexOf('预告其他') === 0 &&
+      String(sectionTabs[1].textContent).indexOf('预告/花絮') === 0 &&
+      pgcEpisodeTabs.some((t) => t.getAttribute('data-tab') === 'main' && t.getAttribute('data-on') === '1'),
+    pgcEpisodeTabs.map((t) => t.textContent),
+  )
+  if (sectionTabs[0]) {
+    sectionTabs[0].emit('click')
+    await new Promise((r) => setTimeout(r, 40))
+  }
+  const pgcSectionBtns = collectByClass(pgcDoc.body, 'dsbili-section-btn')
+  ok(
+    'section tab renders its own episodes',
+    pgcSectionBtns.length === 2 && pgcSectionBtns[0].textContent === 'PV' && pgcSectionBtns[1].textContent === 'OP',
+    pgcSectionBtns.map((b) => b.textContent),
   )
   const pgcMeta = findByClass(pgcDoc.body, 'dsbili-now-meta')
   ok('pgc detail card shows ep + 试看', !!pgcMeta && String(pgcMeta.textContent).includes('ep123') && String(pgcMeta.textContent).includes('试看'), pgcMeta && pgcMeta.textContent)
@@ -2028,11 +2339,263 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   ok('pgc section download carries its ep', pgcDownBodies.length > 1 && pgcDownBodies[pgcDownBodies.length - 1].ep === 200, pgcDownBodies[pgcDownBodies.length - 1])
 
   // 点「第2话」按钮 → 用 ep=124 重新解析，pid 跟着更新（section 的 pid=0 不能拦住选集）。
-  if (pageBtnsAfterSection[1]) pageBtnsAfterSection[1].emit('click')
+  const mainTabAfterSection = collectByClass(pgcDoc.body, 'dsbili-episode-tab').find((t) => t.getAttribute('data-tab') === 'main')
+  if (mainTabAfterSection) {
+    mainTabAfterSection.emit('click')
+    await new Promise((r) => setTimeout(r, 40))
+  }
+  const mainBtnsAfterSection = collectByClass(pgcDoc.body, 'dsbili-page-btn')
+  if (mainBtnsAfterSection[1]) mainBtnsAfterSection[1].emit('click')
   await new Promise((r) => setTimeout(r, 160))
   ok('pgc switching episode requests ep=124', pgcPlayCalls.some((u) => /[?&]ep=124/.test(u)), pgcPlayCalls[pgcPlayCalls.length - 1])
   ok('pgc switch updates pid to 2', pgcApi.state.pid === 2, pgcApi.state.pid)
 
+  // 番剧模式下「上一集 / 下一集」按钮应切同一季相邻集（不是队列下一支）
+  {
+    const navBtns = collectByClass(pgcDoc.body, 'dsbili-btn')
+    const nextEpBtn = navBtns.find((b) => String(b.textContent) === '⏭ 下一集')
+    ok('pgc episode nav shows 下一集 label', !!nextEpBtn)
+    if (nextEpBtn) nextEpBtn.emit('click')
+    await new Promise((r) => setTimeout(r, 160))
+    ok(
+      'pgc 下一集 goes to next episode (ep=125)',
+      /[?&]ep=125/.test(String(pgcPlayCalls[pgcPlayCalls.length - 1] || '')) && pgcApi.state.pid === 3,
+      { url: pgcPlayCalls[pgcPlayCalls.length - 1], pid: pgcApi.state.pid },
+    )
+    const prevEpBtn = collectByClass(pgcDoc.body, 'dsbili-btn').find((b) => String(b.textContent) === '⏮ 上一集')
+    ok('pgc episode nav shows 上一集 label', !!prevEpBtn)
+    if (prevEpBtn) prevEpBtn.emit('click')
+    await new Promise((r) => setTimeout(r, 160))
+    ok(
+      'pgc 上一集 goes to previous episode (ep=124)',
+      /[?&]ep=124/.test(String(pgcPlayCalls[pgcPlayCalls.length - 1] || '')) && pgcApi.state.pid === 2,
+      { url: pgcPlayCalls[pgcPlayCalls.length - 1], pid: pgcApi.state.pid },
+    )
+  }
+
+  // 设置页：总开关 + 片头广告 / 片尾推荐（同一行，各带 ? 说明）+ 自定义时长（复选框 + 秒数 + 「+」按钮）
+  {
+    const skT = findById(pgcDoc.body, 'dsbili-skip-toggle')
+    const skAd = findById(pgcDoc.body, 'dsbili-skip-ad-toggle')
+    const skRec = findById(pgcDoc.body, 'dsbili-skip-rec-toggle')
+    const skI = findById(pgcDoc.body, 'dsbili-skip-intro')
+    const skO = findById(pgcDoc.body, 'dsbili-skip-outro')
+    const skCI = findById(pgcDoc.body, 'dsbili-custom-intro-toggle')
+    const skCO = findById(pgcDoc.body, 'dsbili-custom-outro-toggle')
+    const skAI = findById(pgcDoc.body, 'dsbili-skip-intro-add')
+    const skAO = findById(pgcDoc.body, 'dsbili-skip-outro-add')
+    ok(
+      'settings has skip master + ad/rec options + custom checkboxes + seconds + add buttons',
+      !!skT && !!skAd && !!skRec && !!skI && !!skO && !!skCI && !!skCO && !!skAI && !!skAO,
+    )
+    ok('skip ad/rec options default on', !!skAd && skAd.checked === true && !!skRec && skRec.checked === true)
+    ok('skip labels use 片头广告 / 片尾推荐 wording', hasText(pgcDoc.body, '片头广告') && hasText(pgcDoc.body, '片尾推荐'))
+    const helps = collectByClass(pgcDoc.body, 'dsbili-help')
+    ok('skip options have ? help icons with tooltips', helps.length >= 3 && helps.every((h) => !!h.getAttribute('title')), helps.length)
+    ok('ad/rec options share one row', !!collectByClass(pgcDoc.body, 'dsbili-skipopts')[0])
+    ok('add buttons carry tooltips', skAI && /片头/.test(skAI.getAttribute('title') || '') && skAO && /片尾/.test(skAO.getAttribute('title') || ''))
+    const secTitles = collectByClass(pgcDoc.body, 'dsbili-settings-section-title').map((e) => String(e.textContent))
+    ok('settings page grouped into titled sections', ['外观', '播放', '快捷操作', '插件信息'].every((t) => secTitles.includes(t)), secTitles)
+    if (skT) {
+      skT.checked = true
+      skT.emit('change')
+    }
+    if (skI) {
+      skI.value = '20'
+      skI.emit('change')
+    }
+    if (skO) {
+      skO.value = '30'
+      skO.emit('change')
+    }
+    ok(
+      'skip settings update state',
+      pgcApi.state.skipIntro === true && pgcApi.state.skipAd === true && pgcApi.state.skipRec === true && pgcApi.state.skipIntroSec === 20 && pgcApi.state.skipOutroSec === 30 && pgcApi.state.customIntro === false && pgcApi.state.customOutro === false,
+      { on: pgcApi.state.skipIntro, ad: pgcApi.state.skipAd, rec: pgcApi.state.skipRec, i: pgcApi.state.skipIntroSec, o: pgcApi.state.skipOutroSec },
+    )
+    // 「+」把当前播放时间填进来（片头 = 当前秒数；片尾 = 总时长 − 当前位置），并自动勾上自定义
+    const vEl = findById(pgcDoc.body, 'dsbili-video')
+    vEl.duration = 100
+    vEl.currentTime = 12.6
+    skAI.emit('click')
+    ok('+ fills current time as custom intro seconds', pgcApi.state.skipIntroSec === 13 && pgcApi.state.customIntro === true && skCI.checked === true, { sec: pgcApi.state.skipIntroSec, custom: pgcApi.state.customIntro })
+    vEl.currentTime = 30
+    skAO.emit('click')
+    ok('+ fills remaining time as custom outro seconds', pgcApi.state.skipOutroSec === 70 && pgcApi.state.customOutro === true && skCO.checked === true, { sec: pgcApi.state.skipOutroSec, custom: pgcApi.state.customOutro })
+    ok('+ updates the input values too', String(skI.value) === '13' && String(skO.value) === '70', { i: skI.value, o: skO.value })
+    // 还原手动测试要用的值（自定义仍保持勾选 → 覆盖官方标记走手动时长）
+    skI.value = '20'
+    skI.emit('change')
+    skO.value = '30'
+    skO.emit('change')
+  }  // 自动跳过（手填秒数 / 无官方标记）：片头 → seek 到片头结束；片尾 → 触发结束流程（下一集）
+  {
+    const vEl = findById(pgcDoc.body, 'dsbili-video')
+    pgcApi.state.hdEffective = true
+    pgcApi.state.playing = true
+    vEl.duration = 100
+    vEl.currentTime = 3
+    vEl.paused = false
+    vEl.ended = false
+    // 跳片头要求「已有画面 + 片头位置已缓冲」，否则会打断刚开播的回填（卡死）
+    vEl.readyState = 1
+    vEl.buffered = { length: 0 }
+    pgcApi.endCheck()
+    ok('auto-skip intro waits until buffered (no early seek)', Math.abs(Number(vEl.currentTime) - 3) < 0.05, vEl.currentTime)
+    vEl.readyState = 4
+    vEl.buffered = { length: 1, start: () => 0, end: () => 100 }
+    const callsBefore = pgcPlayCalls.length
+    pgcApi.endCheck()
+    ok('auto-skip intro seeks to intro end', Math.abs(Number(vEl.currentTime) - 20) < 0.05, vEl.currentTime)
+    ok('auto-skip intro does not load another episode', pgcPlayCalls.length === callsBefore)
+    vEl.currentTime = 12
+    pgcApi.endCheck()
+    ok('auto-skip does not repeat intro skip for same episode', Math.abs(Number(vEl.currentTime) - 12) < 0.05, vEl.currentTime)
+    vEl.currentTime = 75 // dur 100 - outro 30 = 70
+    pgcApi.endCheck()
+    await new Promise((r) => setTimeout(r, 160))
+    ok(
+      'auto-skip outro advances to next episode',
+      /[?&]ep=125/.test(String(pgcPlayCalls[pgcPlayCalls.length - 1] || '')),
+      pgcPlayCalls[pgcPlayCalls.length - 1],
+    )
+    pgcApi.state.skipIntro = false
+    pgcApi.state.hdEffective = false
+  }
+
+  // 官方片头/片尾标记（current.skip：op/ed 区间）优先于手填秒数
+  {
+    const vEl = findById(pgcDoc.body, 'dsbili-video')
+    // 取消「自定义时长」的勾选：回到用官方标记
+    const skCI = findById(pgcDoc.body, 'dsbili-custom-intro-toggle')
+    const skCO = findById(pgcDoc.body, 'dsbili-custom-outro-toggle')
+    if (skCI) {
+      skCI.checked = false
+      skCI.emit('change')
+    }
+    if (skCO) {
+      skCO.checked = false
+      skCO.emit('change')
+    }
+    pgcApi.state.current.skip = { op: { start: 5, end: 20 }, ed: { start: 80, end: 95 } }
+    pgcApi.state.skipIntro = true
+    pgcApi.state.skipAd = false // 只跳片头本身，保留开头广告/前情
+    pgcApi.state.skipRec = false // 只跳片尾本身，保留片尾后的推荐
+    pgcApi.state.hdEffective = true
+    pgcApi.state.playing = true
+    vEl.duration = 200
+    vEl.readyState = 4
+    // 只有一点数据、op.end(20) 还没缓冲：官方标记仍应立即跳到 20，不等缓冲
+    vEl.buffered = { length: 1, start: () => 0, end: () => 12 }
+    vEl.currentTime = 10 // 在 op 区间 [5,20) 内
+    vEl.emit('timeupdate') // 触发进度条重绘（会画片头/片尾标记）
+    const skipMarks = collectByClass(pgcDoc.body, 'dsbili-skipmark')
+    const skipMarkPoints = skipMarks.filter((m) => String(m.className).indexOf('dsbili-skipmarks') === -1)
+    ok('progress bar marks skip intro/outro points', skipMarkPoints.length === 2, skipMarks.map((m) => String(m.className)))
+    pgcApi.endCheck()
+    ok('official skip marker jumps opening to op.end', Math.abs(Number(vEl.currentTime) - 20.5) < 0.05, vEl.currentTime)
+    // 片尾不要求目标已缓冲（缓冲有洞时也必须能跳，否则会「卡在片尾」）；skipRec 关 → 跳到 ed.end 看推荐
+    vEl.buffered = { length: 1, start: () => 0, end: () => 88 }
+    vEl.currentTime = 85 // 在 ed 区间 [80,95) 内
+    pgcApi.endCheck()
+    ok('official skip marker jumps ending to ed.end (skipRec off)', Math.abs(Number(vEl.currentTime) - 95.6) < 0.05, vEl.currentTime)
+    pgcApi.state.skipIntro = false
+    pgcApi.state.hdEffective = false
+  }
+
+  // 两个可选附加项：开头广告 / 片尾后的推荐
+  {
+    const vEl = findById(pgcDoc.body, 'dsbili-video')
+    const skT = findById(pgcDoc.body, 'dsbili-skip-toggle')
+    const skAd = findById(pgcDoc.body, 'dsbili-skip-ad-toggle')
+    const skRec = findById(pgcDoc.body, 'dsbili-skip-rec-toggle')
+    pgcApi.state.current.skip = { op: { start: 5, end: 20 }, ed: { start: 80, end: 95 } }
+    pgcApi.state.hdEffective = true
+    pgcApi.state.playing = true
+    vEl.duration = 200
+    vEl.readyState = 4
+    vEl.buffered = { length: 1, start: () => 0, end: () => 200 }
+    if (skT) {
+      skT.checked = true
+      skT.emit('change')
+    }
+    if (skAd) {
+      skAd.checked = true
+      skAd.emit('change')
+    }
+    if (skRec) {
+      skRec.checked = true
+      skRec.emit('change')
+    }
+    ok('skip option toggles persist to state', pgcApi.state.skipIntro === true && pgcApi.state.skipAd === true && pgcApi.state.skipRec === true)
+    vEl.currentTime = 1 // 片头 op.start=5 之前的广告/前情
+    pgcApi.endCheck()
+    ok('skip-ad option: jumps from leading ad straight to op.end', Math.abs(Number(vEl.currentTime) - 20.5) < 0.05, vEl.currentTime)
+    // 关掉「跳过开头广告」：开头广告/前情照常看，到 op.start 才跳片头
+    if (skAd) {
+      skAd.checked = false
+      skAd.emit('change')
+    }
+    vEl.currentTime = 2
+    pgcApi.endCheck()
+    ok('skip-ad off keeps the leading ad playing', Math.abs(Number(vEl.currentTime) - 2) < 0.05, vEl.currentTime)
+    vEl.currentTime = 10
+    pgcApi.endCheck()
+    ok('skip-ad off: intro still skipped once inside op range', Math.abs(Number(vEl.currentTime) - 20.5) < 0.05, vEl.currentTime)
+    // 片尾（skipRec 开）：到 ed.start 直接进下一集（ED + 后面的推荐一起跳过）
+    pgcApi.state.pid = 1
+    const callsBeforeRec = pgcPlayCalls.length
+    vEl.currentTime = 85
+    pgcApi.endCheck()
+    await new Promise((r) => setTimeout(r, 160))
+    ok(
+      'skip-rec option: ending jumps straight to next episode',
+      pgcPlayCalls.length > callsBeforeRec && /[?&]ep=124/.test(String(pgcPlayCalls[pgcPlayCalls.length - 1] || '')),
+      pgcPlayCalls[pgcPlayCalls.length - 1],
+    )
+    pgcApi.state.skipIntro = false
+    pgcApi.state.hdEffective = false
+  }
+  // 勾上「自定义时长」→ 覆盖官方标记（不再用 op/ed 区间）
+  {
+    const vEl = findById(pgcDoc.body, 'dsbili-video')
+    const skCI = findById(pgcDoc.body, 'dsbili-custom-intro-toggle')
+    const skCO = findById(pgcDoc.body, 'dsbili-custom-outro-toggle')
+    pgcApi.state.current.skip = { op: { start: 5, end: 20 }, ed: { start: 80, end: 95 } }
+    pgcApi.state.skipIntro = true
+    pgcApi.state.skipAd = true
+    pgcApi.state.skipRec = true
+    pgcApi.state.pid = 1
+    pgcApi.state.hdEffective = true
+    pgcApi.state.playing = true
+    vEl.duration = 100
+    vEl.readyState = 4
+    vEl.buffered = { length: 1, start: () => 0, end: () => 100 }
+    if (skCI) {
+      skCI.checked = true
+      skCI.emit('change')
+    }
+    if (skCO) {
+      skCO.checked = true
+      skCO.emit('change')
+    }
+    const skI = findById(pgcDoc.body, 'dsbili-skip-intro')
+    const skO = findById(pgcDoc.body, 'dsbili-skip-outro')
+    skI.value = '10'
+    skI.emit('change')
+    skO.value = '10'
+    skO.emit('change')
+    vEl.currentTime = 3
+    pgcApi.endCheck()
+    ok('custom intro seconds override official marker', Math.abs(Number(vEl.currentTime) - 10) < 0.05, vEl.currentTime)
+    const callsBeforeCustomOutro = pgcPlayCalls.length
+    vEl.currentTime = 92 // dur 100 - 自定义片尾 10 = 90 → 已过，触发结束流程
+    pgcApi.endCheck()
+    await new Promise((r) => setTimeout(r, 160))
+    ok('custom outro seconds override official marker (advances at 90s)', pgcPlayCalls.length > callsBeforeCustomOutro, pgcPlayCalls[pgcPlayCalls.length - 1])
+    pgcApi.state.skipIntro = false
+    pgcApi.state.hdEffective = false
+  }
   // ss / md 输入分别带 ss= / md= 参数
   pgcApi.play('https://www.bilibili.com/bangumi/play/ss500')
   await new Promise((r) => setTimeout(r, 120))
@@ -2145,6 +2708,7 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
       const mP = /[?&]p=(\d+)/.exec(u)
       const pid = mP ? Number(mP[1]) : 1
       const bigSeason = mSs && mSs[1] === '21288'
+      const mediumSeason = mSs && mSs[1] === '28747'
       const pages = bigSeason
         ? Array.from({ length: 4552 }, (_, i) => ({
             page: i + 1,
@@ -2154,6 +2718,29 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
             part: '第' + (i + 1) + '话',
             duration: 1380,
           }))
+        : mediumSeason
+          ? Array.from({ length: 205 }, (_, i) => ({
+              page: i + 1,
+              epId: 200000 + i,
+              cid: 1,
+              epLabel: '第' + (i + 1) + '话',
+              part: '第' + (i + 1) + '话',
+              duration: 1200,
+            }))
+          : []
+      const sections = bigSeason
+        ? [{
+            title: '修仙之旅',
+            episodes: Array.from({ length: 123 }, (_, i) => ({
+              epId: 700000 + i,
+              cid: 1,
+              epLabel: '花絮' + (i + 1),
+              title: '花絮' + (i + 1),
+              duration: 30,
+              section: true,
+              sectionTitle: '修仙之旅',
+            })),
+          }]
         : []
       payload = {
         ok: true,
@@ -2171,8 +2758,9 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
         height: 720,
         src: '/dsh-bili/media?ep=900&cid=1',
         pages,
+        sections,
       }
-    } else if (u.includes('/queue')) payload = { ok: true, list: [] }
+    } else if (u.includes('/queue')) payload = { ok: true, list: [{ bvid: 'BV1OLD', title: '推荐旧内容', pic: 'http://i0.hdslb.com/old.jpg', owner: 'UP主', duration: 60, tname: '测试分区' }] }
     else if (u.includes('/dm')) payload = { ok: true, list: [] }
     return Promise.resolve({ json: () => Promise.resolve(payload) })
   }
@@ -2227,7 +2815,21 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
 
   const srcPgc = findById(doc.body, 'dsbili-src-pgc')
   ok('pgc entry: 番剧 source button exists', !!srcPgc)
+  // 先加载旧来源（推荐），验证切到番剧时不会继续显示旧列表。
+  await api.loadQueue()
+  await new Promise((r) => setTimeout(r, 100))
+  ok('pgc entry: old source list rendered first', hasTextIncluding(doc.body, '推荐旧内容'))
+  const oldCover = findByClass(doc.body, 'dsbili-item-cover')
+  ok(
+    'video list shows cover + owner/duration',
+    !!oldCover &&
+      String(oldCover.src).indexOf('https://i0.hdslb.com/old.jpg') !== -1 &&
+      hasTextIncluding(doc.body, 'UP主') &&
+      hasTextIncluding(doc.body, '1:00'),
+    oldCover && oldCover.src,
+  )
   srcPgc.emit('click')
+  ok('pgc entry: switching source clears stale list immediately', !hasTextIncluding(doc.body, '推荐旧内容'))
   await new Promise((r) => setTimeout(r, 160))
   ok('pgc entry: source switches to pgc', api.state.source === 'pgc')
   ok(
@@ -2299,31 +2901,158 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
     playCalls[playCalls.length - 1],
   )
 
-  // 超长篇剧（4000+ 集）不能渲染几千个按钮：使用紧凑「上一话/下一话/跳集」。
+  // 超长篇剧（4000+ 集）也统一走 50/页 + 页码跳转，不再渲染几千个按钮。
   api.play('ss21288')
   await new Promise((r) => setTimeout(r, 220))
-  const pageInfo = findByClass(doc.body, 'dsbili-page-info')
+  const hugePageBtns = collectByClass(doc.body, 'dsbili-page-btn')
+  const hugeTabs = collectByClass(doc.body, 'dsbili-episode-tab')
   ok(
-    'pgc entry: huge season uses compact episode selector',
-    !!pageInfo && String(pageInfo.textContent).includes('共4552话') && collectByClass(doc.body, 'dsbili-page-btn').length === 0,
-    pageInfo && pageInfo.textContent,
+    'pgc entry: huge season is paged, not thousands of buttons',
+    hugePageBtns.length === 50 && hugeTabs.some((t) => t.getAttribute('data-tab') === 'main' && t.getAttribute('data-on') === '1'),
+    { n: hugePageBtns.length, tabs: hugeTabs.map((t) => t.textContent) },
   )
-  const jumpInput = findByClass(doc.body, 'dsbili-page-jump')
-  ok('pgc entry: huge season has jump input', !!jumpInput)
+  const hugeSectionTab = hugeTabs.find((t) => /^sec:/.test(String(t.getAttribute('data-tab') || '')))
+  ok(
+    'huge section groups are tabs, not rendered inline',
+    !!hugeSectionTab && collectByClass(doc.body, 'dsbili-section-btn').length === 0,
+  )
+  if (hugeSectionTab) {
+    hugeSectionTab.emit('click')
+    await new Promise((r) => setTimeout(r, 30))
+    ok('huge section tab renders first 50', collectByClass(doc.body, 'dsbili-section-btn').length === 50)
+  }
+  const mainTabForHuge = collectByClass(doc.body, 'dsbili-episode-tab').find((t) => t.getAttribute('data-tab') === 'main')
+  if (mainTabForHuge) {
+    mainTabForHuge.emit('click')
+    await new Promise((r) => setTimeout(r, 30))
+  }
+  const jumpInput = findByClass(doc.body, 'dsbili-episode-page-input')
+  ok('pgc entry: pager has page jump input', !!jumpInput)
   if (jumpInput) {
-    jumpInput.value = '4234'
+    jumpInput.value = '2'
     jumpInput.emit('keydown', { key: 'Enter' })
-    await new Promise((r) => setTimeout(r, 180))
+    await new Promise((r) => setTimeout(r, 30))
+    const jumped = collectByClass(doc.body, 'dsbili-page-btn')
     ok(
-      'pgc entry: huge season jump requests target episode',
-      playCalls.some((u) => /[?&]p=4234/.test(u)),
-      playCalls[playCalls.length - 1],
+      'pgc entry: page jump switches to page 2',
+      jumped.length === 50 && jumped[0].textContent === '第51话',
+      jumped[0] && jumped[0].textContent,
     )
   }
+  // 205 话仍在网格阈值内：用户能直接点集数，不要退化成紧凑选择器。
+  api.play('ss28747')
+  await new Promise((r) => setTimeout(r, 220))
+  const mediumPageBtns = collectByClass(doc.body, 'dsbili-page-btn')
+  ok(
+    '205-episode season is paged 50 per page',
+    mediumPageBtns.length === 50 &&
+      !collectByClass(doc.body, 'dsbili-pages').some((n) => n.getAttribute('data-compact') === '1') &&
+      !!findByClass(doc.body, 'dsbili-episode-pager'),
+    mediumPageBtns.length,
+  )
+  const pagerNext = collectByClass(doc.body, 'dsbili-pager-btn').find((b) => b.textContent === '下一页')
+  if (pagerNext) {
+    const beforeInfo = findByClass(doc.body, 'dsbili-page-info')
+    const beforePage = Number((/第\s*(\d+)/.exec(String(beforeInfo && beforeInfo.textContent)) || [])[1]) || 1
+    pagerNext.emit('click')
+    await new Promise((r) => setTimeout(r, 30))
+    const secondPageBtns = collectByClass(doc.body, 'dsbili-page-btn')
+    const afterInfo = findByClass(doc.body, 'dsbili-page-info')
+    const afterPage = Number((/第\s*(\d+)/.exec(String(afterInfo && afterInfo.textContent)) || [])[1]) || 1
+    ok(
+      'episode pager moves to next 50',
+      secondPageBtns.length === Math.min(50, 205 - beforePage * 50) &&
+        afterPage === beforePage + 1 &&
+        secondPageBtns[0].textContent === '第' + (beforePage * 50 + 1) + '话',
+      { n: secondPageBtns.length, beforePage, afterPage, first: secondPageBtns[0] && secondPageBtns[0].textContent },
+    )
+  }
+// ── 启动竞态：状态选中番剧，auth 先按默认来源拉了推荐，恢复后必须重新拉番剧 ──
+{
+  const doc = makeDocument()
+  const calls = []
+  function restoreFetch(url, opts) {
+    const u = String(url)
+    calls.push(u)
+    let payload = {}
+    if (u.includes('/auth/status')) payload = { ok: true, loggedIn: true, account: { uname: '恢复', mid: 1 } }
+    else if (u.includes('/state')) {
+      payload =
+        opts && opts.method === 'POST'
+          ? { ok: true }
+          : {
+              ok: true,
+              state: {
+                source: 'pgc',
+                sourcePicked: true,
+                pgcMode: 'index',
+                pgcSeasonType: 2,
+                pgcOrder: 0,
+                count: 12,
+              },
+            }
+    } else if (u.includes('/pgc')) {
+      payload = {
+        ok: true,
+        hasMore: false,
+        list: [
+          { kind: 'pgc', seasonId: 21288, title: '番剧列表内容', cover: '', subtitle: '全4234集', pid: 1, badge: '大会员' },
+        ],
+      }
+    } else if (u.includes('/queue')) {
+      payload = { ok: true, list: [{ bvid: 'BV1OLD', title: '推荐旧内容' }] }
+    } else if (u.includes('/downloads')) payload = { ok: true, list: [], dir: '/tmp' }
+    else if (u.includes('/download')) payload = { ok: true, task: null }
+    else if (u.includes('/dm')) payload = { ok: true, list: [] }
+    else if (u.includes('/play')) payload = { ok: false, error: 'not needed' }
+    return Promise.resolve({ json: () => Promise.resolve(payload) })
+  }
+  const win = {
+    document: doc,
+    fetch: restoreFetch,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    MutationObserver: undefined,
+    console,
+    location: { search: '' },
+    navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/122.0 Safari/537.36' },
+    open: function () {
+      return {}
+    },
+    __DSH_BILI_BG__: Object.assign({}, window.__DSH_BILI_BG__, { pgc: '/dsh-bili/pgc' }),
+  }
+  win.window = win
+  win.globalThis = win
+  const runner = new Function(
+    'window',
+    'document',
+    'fetch',
+    'setTimeout',
+    'clearTimeout',
+    'console',
+    code + '\nreturn window.__DSH_BILI_BG_API__;',
+  )
+  const api = runner(win, doc, restoreFetch, setTimeout, clearTimeout, console)
+  await new Promise((r) => setTimeout(r, 700))
+  const pgcRows = []
+  ;(function walk(n) {
+    if (!n) return
+    if (String(n.className || '').indexOf('dsbili-item-pgc') !== -1) pgcRows.push(n)
+    for (const c of n.children || []) walk(c)
+  })(doc.body)
+  ok('startup: restored source is pgc', api.state.source === 'pgc')
+  ok('startup: restored category/mode kept', api.state.pgcSeasonType === 2 && api.state.pgcMode === 'index')
+  ok('startup: list reloaded for restored source, not stale feed', pgcRows.length === 1 && hasTextIncluding(pgcRows[0], '番剧列表内容') && !hasTextIncluding(doc.body, '推荐旧内容'))
   api.teardown()
+}
 }
 
 // 清理主 runtime 的轮询定时器，否则下载轮询会让测试进程无法退出。
 api.teardown()
 
 console.log(`\n${pass} checks passed`)
+// 测试里会创建多个独立运行时；个别 UI one-shot 定时器不保证在 teardown 前到期，
+// 完成全部断言后显式退出，避免测试进程被假定时器挂住。
+process.exit(process.exitCode || 0)

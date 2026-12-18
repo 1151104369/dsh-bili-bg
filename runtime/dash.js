@@ -547,7 +547,7 @@
    * `arrayBuffer()` 就会一直等到整个响应结束 → 20s 看门狗触发「高清初始化超时」。
    * 这里改成流式读、够数就 cancel，保证探针一定能在有限字节内结束。
    */
-  function readAtMost(res, limit) {
+  function readAtMost(res, limit, stallMs) {
     var cap = Number(limit) > 0 ? Number(limit) : 0
     if (res && res.body && typeof res.body.getReader === 'function') {
       var reader = res.body.getReader()
@@ -562,15 +562,48 @@
         }
         return out
       }
+      // 单次读停滞（CDN 半死连接）不能无限等：超过 10s 没有任何新字节就中止并报错，
+      // 让上层尽快回退，而不是等 20s 初始化看门狗给一个笼统的「超时」。
+      var READ_STALL_MS = Number(stallMs) > 0 ? Number(stallMs) : 10000
       function step() {
-        return reader.read().then(function (r) {
+        var settled = false
+        var timer = null
+        var guarded = new Promise(function (resolve, reject) {
+          timer = global.setTimeout(function () {
+            if (settled) return
+            settled = true
+            try {
+              var cancelled = reader.cancel()
+              if (cancelled && typeof cancelled.catch === 'function') cancelled.catch(noop)
+            } catch (e) {
+              /* ignore */
+            }
+            reject(new Error('读取分轨数据停滞（' + Math.round(READ_STALL_MS / 1000) + 's 无新数据）'))
+          }, READ_STALL_MS)
+          reader.read().then(
+            function (r) {
+              if (settled) return
+              settled = true
+              global.clearTimeout(timer)
+              resolve(r)
+            },
+            function (e) {
+              if (settled) return
+              settled = true
+              global.clearTimeout(timer)
+              reject(e)
+            },
+          )
+        })
+        return guarded.then(function (r) {
           if (r.done) return finish()
           var c = u8(r.value)
           chunks.push(c)
           total += c.length
           if (cap > 0 && total >= cap) {
             try {
-              reader.cancel()
+              var cancelled2 = reader.cancel()
+              if (cancelled2 && typeof cancelled2.catch === 'function') cancelled2.catch(noop)
             } catch (e) {
               /* ignore */
             }
@@ -626,6 +659,17 @@
     var order = ['video', 'audio']
     var pendingSeek = null
     var evictTimer = null
+    var evictTick = 0
+    // 最近发生的关键动作（seek/回收/配额/读结束…），排障用；随 diag() 输出到 state.hdDiag
+    var actionLog = []
+    function logAct(e) {
+      try {
+        actionLog.push({ e: String(e), t: Math.round(currentTime() * 10) / 10, at: Date.now() })
+        if (actionLog.length > 20) actionLog.shift()
+      } catch (err) {
+        /* ignore */
+      }
+    }
 
     function setStatus(s, m) {
       try {
@@ -665,6 +709,11 @@
         }
       }
       return NaN
+    }
+    /** 播放头之后还有多少秒已缓冲（播放头不在任何 ready 区间内返回 -1）。 */
+    function bufferedAhead(ts, t) {
+      var end = bufferedRangeEndAt(ts, t)
+      return isFinite(end) ? end - t : -1
     }
     function covers(ts, t) {
       var b = bufferedOf(ts)
@@ -749,6 +798,9 @@
           sb: sb,
           initBytes: null,
           initEnd: 0,
+          // 初始化阶段遥测：卡住时能直接看出停在「拉 headers / 读 body / 解析 / append」哪一步。
+          diagPhase: 'created',
+          diagPhaseAt: Date.now(),
           timescale: 1000,
           sidx: null,
           scan: null,
@@ -821,14 +873,33 @@
       try {
         ts.sb.appendBuffer(bytes)
         ts.firstAppend = true
+        ts.quotaRetries = 0
       } catch (e) {
         ts.appendBusy = false
         if (e && e.name === 'QuotaExceededError') {
-          // 配额不足：对称回收后重试当前这一块（先放回队首）
+          // 配额不足：把当前块放回队首，异步强制回收后再重试。
+          // 不能同步重试：evictSymmetrically 在 seeking/pendingSeek 或「无内容可删」时会同步
+          // 回调 done() → pumpAppends → appendBuffer 又抛 Quota → 递归爆栈。
+          // 这里用 setTimeout(0) 断开调用栈，并设重试上限；实在放不下就 fail 走回退。
+          ts.quotaRetries = (ts.quotaRetries || 0) + 1
+          logAct('quota')
+          if (ts.quotaRetries > 6) {
+            fail('MSE 配额不足：强制回收后仍无法 append（' + ts.kind + '，len=' + ts.lastAppend.len + '）')
+            return
+          }
           ts.appendQueue.unshift(bytes)
-          evictSymmetrically(function () {
-            pumpAppends(ts)
-          })
+          global.setTimeout(function () {
+            if (destroyed || ts.appendQueue[0] !== bytes) return
+            // 以 pendingSeek（如有）为回收基准：seek 回填期间也能强制腾配额。
+            var quotaAnchor = pendingSeek !== null ? pendingSeek : currentTime()
+            evictSymmetrically(
+              function () {
+                pumpAppends(ts)
+              },
+              true,
+              quotaAnchor,
+            )
+          }, 0)
           return
         }
         fail('append 失败（' + ts.kind + '，box=' + ts.lastAppend.box + '，from=' + ts.lastAppend.from + '）：' + msgOf(e))
@@ -860,14 +931,24 @@
     /** 安全 remove：先等空闲再删，删完等 updateend。两轨用同一时间窗调用 → 对称。 */
     function removeRange(ts, a, b) {
       if (!(b > a)) return Promise.resolve()
-      return whenIdle(ts).then(function () {
-        try {
-          ts.sb.remove(a, b)
-        } catch (e) {
-          return undefined
-        }
-        return waitDrain(ts)
-      })
+      // 同一轨的 remove 必须串行：两次 remove 同时发，第二次会因 SourceBuffer updating
+      // 抛 InvalidStateError，被 catch 吞掉 → 实际删除量小于预期。
+      var prev = ts.removeChain || Promise.resolve()
+      var next = prev
+        .catch(noop)
+        .then(function () {
+          return whenIdle(ts)
+        })
+        .then(function () {
+          try {
+            ts.sb.remove(a, b)
+          } catch (e) {
+            return undefined
+          }
+          return waitDrain(ts)
+        })
+      ts.removeChain = next.catch(noop)
+      return next
     }
 
     /**
@@ -875,18 +956,21 @@
      * 既清掉播过的旧数据，也清掉 seek 后遗留在远处的旧 range（否则多次拖动后会累积占内存）。
      * 正在 seek（pendingSeek 未落）时跳过，避免把刚回填的目标分片删掉。
      */
-    function evictSymmetrically(done) {
+    function evictSymmetrically(done, force, anchorTime) {
       if (destroyed) {
         if (typeof done === 'function') done()
         return
       }
-      if (seeking || pendingSeek !== null) {
+      var forcedAnchor = typeof anchorTime === 'number' && isFinite(anchorTime) ? anchorTime : null
+      if (forcedAnchor === null && (seeking || pendingSeek !== null)) {
         if (typeof done === 'function') done()
         return
       }
-      var cur = currentTime()
-      var lo = Math.max(0, cur - evictBehind)
-      var hi = cur + Math.max(horizon * 2, 240)
+      var cur = forcedAnchor !== null ? forcedAnchor : currentTime()
+      // 正常回收：保留「后方 evictBehind 秒 ~ 前方约 horizon」窗口。
+      // force（QuotaExceeded 时）：把前方窗口收紧到 horizon/2，确保能立刻腾出配额。
+      var lo = Math.max(0, cur - (force ? Math.min(evictBehind, 15) : evictBehind))
+      var hi = cur + (force ? Math.max(horizon * 0.5, 15) : Math.max(horizon * 1.25 + 5, 60))
       var jobs = []
       for (var i = 0; i < order.length; i += 1) {
         var ts = state[order[i]]
@@ -900,6 +984,7 @@
         if (typeof done === 'function') done()
         return
       }
+      logAct(force ? 'evict-force' : 'evict')
       Promise.all(jobs)
         .catch(noop)
         .then(function () {
@@ -950,26 +1035,39 @@
       })
     }
 
-    function fetchRange(url, start, end) {
+    function fetchRange(url, start, end, ts) {
       if (!fetchFn) return Promise.reject(new Error('fetch 不可用'))
       var r = 'bytes=' + (start >= 0 ? start : 0) + '-'
       if (end !== undefined && end >= 0) r += end
       var limit = end !== undefined && end >= 0 ? end - (start >= 0 ? start : 0) + 1 : PROBE
+      function phase(p) {
+        if (!ts) return
+        ts.diagPhase = p
+        ts.diagPhaseAt = Date.now()
+      }
+      phase('fetch-headers')
       return fetchOnce(url, { cache: 'no-store', headers: { Range: r } }).then(function (res) {
+        phase('read-body')
         if (!res || !res.ok) throw new Error('http ' + (res && res.status))
-        return readAtMost(res, limit)
+        return readAtMost(res, limit).then(function (ab) {
+          phase('read-done')
+          return ab
+        })
       })
     }
 
     function fetchInit(ts) {
-      return fetchRange(ts.spec.media, 0, PROBE)
+      return fetchRange(ts.spec.media, 0, PROBE, ts)
         .then(function (ab) {
+          ts.diagPhase = 'parse-init'
+          ts.diagPhaseAt = Date.now()
           var bytes = u8(ab)
+          ts.diagBytes = bytes.length
           var initEnd = initEndOf(bytes)
           if (initEnd <= 0) throw new Error('该分轨没有可用 init 段')
           if (initEnd > bytes.length) {
             // 探针没装下整个 moov：按需补齐
-            return fetchRange(ts.spec.media, 0, initEnd - 1).then(function (fullAb) {
+            return fetchRange(ts.spec.media, 0, initEnd - 1, ts).then(function (fullAb) {
               var full = u8(fullAb)
               ts.initBytes = full.subarray(0, initEndOf(full) || initEnd)
               ts.initEnd = ts.initBytes.length
@@ -985,8 +1083,13 @@
           ts.timescale = mediaTimescaleOf(ts.initBytes) || 1000
           // 重置索引（基准 0；媒体流从 initEnd 起读时会把 initEnd 计入_consumed）
           resetScanner(ts, 0)
+          ts.diagPhase = 'append-init'
+          ts.diagPhaseAt = Date.now()
           enqueueAppend(ts, ts.initBytes)
-          return whenAppendsSettled(ts)
+          return whenAppendsSettled(ts).then(function () {
+            ts.diagPhase = 'init-done'
+            ts.diagPhaseAt = Date.now()
+          })
         })
     }
 
@@ -1137,6 +1240,66 @@
       }
     }
 
+    /**
+     * pendingSeek 长时间没落地（seek 后回填数据没跟上、reading 被背压等死等）→ 重新发起一次 seek。
+     * 最多重试 2 次，随后就交给上层失败的兜底（不无限重试）。
+     */
+    function checkPendingSeekStall() {
+      if (destroyed || pendingSeek === null || seeking) return
+      var now = Date.now()
+      if (!pendingSeekSince) pendingSeekSince = now
+      if (now - pendingSeekSince < 12000) return
+      if (pendingSeekRetries >= 2) {
+        fail('seek 后回填超时：目标 ' + Math.round(pendingSeek * 10) / 10 + 's 一直未就绪')
+        return
+      }
+      pendingSeekRetries += 1
+      pendingSeekSince = now
+      logAct('seek-retry')
+      seekTo(pendingSeek, true)
+    }
+
+    /**
+     * 播放卡在缓冲空洞：播放头之后几乎没数据（或播放头已不在任何 ready 区间），
+     * 且持续 4s 没有推进 → 从当前位置重新 seek 回填。
+     * 典型场景：seek 到远处后又拖回旧缓冲，旧 range 覆盖目标但末端就在眼前，
+     * 后面一段从没被读取过 → 播完这点就永久停住。
+     */
+    var starveSince = 0
+    function checkBufferStarvation() {
+      if (destroyed || seeking || pendingSeek !== null) {
+        starveSince = 0
+        return
+      }
+      if (!video || video.paused || !state.video) {
+        starveSince = 0
+        return
+      }
+      var t = currentTime()
+      if (!(t >= 2)) {
+        starveSince = 0
+        return
+      }
+      if (duration > 0 && t >= duration - 2) {
+        starveSince = 0
+        return
+      }
+      var ahead = bufferedAhead(state.video, t)
+      if (ahead > 0.5) {
+        starveSince = 0
+        return
+      }
+      var now = Date.now()
+      if (!starveSince) {
+        starveSince = now
+        return
+      }
+      if (now - starveSince < 4000) return
+      starveSince = 0
+      logAct('starve-seek')
+      seekTo(t + 0.05)
+    }
+
     function pumpReader(ts, token) {
       function stale() {
         return destroyed || ts.fetchToken !== token || !ts.reader
@@ -1149,6 +1312,10 @@
         // 终点」判断前方还有多少，避免 seek 后留下远处旧缓冲导致误判。
         var anchor = pendingSeek !== null ? pendingSeek : currentTime()
         var endAt = bufferedRangeEndAt(ts, anchor)
+        // 只有 anchor 真正位于某个已缓冲区间内时才做背压。anchor 不在任何区间里
+        // （往回 seek 到旧 range 之前，或落在两个 range 之间的 gap）时，任何「用别的
+        // range 末端限流」的兜底都会把回填读循环等死（已实际复现过两种卡死）。
+        // 未覆盖时一律允许读取，等 anchor 被覆盖后再按区间末端限流。
         if (isFinite(endAt) && endAt - anchor > horizon) {
           // 背压等待：此时没有在途 read，不该计入停滞看门狗。
           ts.expectingData = false
@@ -1162,6 +1329,7 @@
             if (r.done) {
               ts.reader = null
               ts.readDone = true
+              logAct('read-done-' + ts.kind)
               whenAppendsSettled(ts).then(maybeEndOfStream)
               return
             }
@@ -1300,7 +1468,13 @@
           return
         }
         checkStreamStall() // 停滞看门狗：暂停时拉流挂死也要能自愈，不挑播放状态
-        if (video && !video.paused) evictSymmetrically()
+        checkPendingSeekStall() // seek 后 pendingSeek 一直没落地也要能自愈
+        checkBufferStarvation() // 卡在缓冲空洞（播放头之后没数据）→ 重新 seek 回填
+        // 配额回收每 15s 一次即可：每 5s remove 一次会让 MSE 解码器频繁重置，
+        // 4K/HDR 下表现为「规律性」的短暂卡顿/掉帧。
+        evictTick += 1
+        // 30s 回收一次（原来 15s）：remove 会让 MSE 解码器短暂重置，4K/HDR 下越少越好
+        if (video && !video.paused && evictTick % 6 === 0) evictSymmetrically()
       }, tickMs)
     }
 
@@ -1309,10 +1483,14 @@
     // 这里串行化：正在 seek 时只记住最后一个目标，完成后接着执行。
     var seeking = false
     var queuedSeek = null
+    var pendingSeekSince = 0
+    var pendingSeekRetries = 0
 
-    function seekTo(t) {
+    function seekTo(t, isRetry) {
       var target = clamp(Number(t) || 0, 0, duration > 0 ? duration : 1e9)
       queuedSeek = target
+      // 新的（用户）seek 重置看门狗计数；看门狗自己的重试不重置
+      if (isRetry !== true) pendingSeekRetries = 0
       if (seeking) return
       runSeek()
     }
@@ -1325,7 +1503,12 @@
         pendingSeek = target
         return
       }
-      if (covers(state.video, target) && (!state.audio || covers(state.audio, target))) {
+      var seekAheadV = bufferedAhead(state.video, target)
+      var seekAheadA = state.audio ? bufferedAhead(state.audio, target) : 999
+      // 「已覆盖」还要求目标之后至少有 2s 数据：目标若正好是旧缓冲的末尾（往回拖常见），
+      // 直接跳过去会立刻播空卡住 —— 这种情况走回填，把目标之后的 gap 一起补上。
+      if (seekAheadV >= 2 && seekAheadA >= 2) {
+        logAct('seek-fast')
         try {
           video.fastSeek ? video.fastSeek(target) : (video.currentTime = target)
         } catch (e) {
@@ -1335,14 +1518,23 @@
             /* ignore */
           }
         }
+        // 已覆盖的新目标落地：之前未落地的旧 pendingSeek 作废，否则回填完旧目标后
+        // updateend 会 applyPendingSeek 把用户拽回旧位置。
+        if (pendingSeek !== null) {
+          pendingSeek = null
+          pendingSeekSince = 0
+        }
         notifySeeked(target)
+        pendingSeekRetries = 0
         // 已缓冲范围内是瞬时的；若期间又来了新目标，继续处理
         if (queuedSeek !== null) global.setTimeout(runSeek, 0)
         return
       }
       // 未缓冲：两轨都从目标分片重新拉取（不清空已有 buffer，见 refillTrack）
+      logAct('seek-refill')
       seeking = true
       pendingSeek = target
+      pendingSeekSince = Date.now()
       var v = state.video
       var a = state.audio
       var waits = []
@@ -1447,6 +1639,7 @@
       if (pendingSeek === null || !state.video) return
       var t = pendingSeek
       pendingSeek = null
+      pendingSeekRetries = 0
       try {
         // 用 currentTime 精确定位（两轨在同一 media element 上，会一起跳转，天然同步）。
         video.currentTime = t
@@ -1506,6 +1699,10 @@
     return {
       load: load,
       seek: seekTo,
+      /** 是否正在做 seek / 回填（上层据此避免在回填中途再插一次 seek）。 */
+      busy: function () {
+        return !!(seeking || pendingSeek !== null)
+      },
       /** 排障快照：各轨最近 append / 拉取偏移 / buffer 区间（诊断用，勿依赖）。 */
       diag: function () {
         var out = {}
@@ -1528,6 +1725,9 @@
             lastAppend: ts.lastAppend || null,
             lastFetchFrom: ts.lastFetchFrom || 0,
             bytesFetched: ts.bytesFetched || 0,
+            phase: ts.diagPhase || '',
+            phaseMs: ts.diagPhaseAt ? Date.now() - ts.diagPhaseAt : null,
+            probeBytes: ts.diagBytes || 0,
             bufferedEnd: bufferedEnd(ts),
             // 完整的 buffered 区间列表 [[start,end],...]——上层进度条用两轨交集画缓冲层。
             ranges: ranges,
@@ -1544,6 +1744,7 @@
         out.pendingSeek = pendingSeek
         out.seeking = seeking
         out.libVersion = '1.0.1'
+        out.log = actionLog.slice()
         return out
       },
       play: function () {

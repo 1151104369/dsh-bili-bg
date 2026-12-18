@@ -23,6 +23,7 @@ const { parsePoll, saveAuth } = await import('../lib/auth.js')
 const { pickDashTracks, findFfmpeg, expandDir, createDownloader } = await import('../lib/download.js')
 const { listDirs, rootsForPlatform } = await import('../lib/browse.js')
 const { extractTarEntry } = await import('../lib/ffmpeg.js')
+const { parseDanmakuXml, parseDanmakuSeg } = await import('../lib/danmaku.js')
 
 const routes = new Map()
 const handlers = {}
@@ -84,26 +85,31 @@ assert.ok(
 )
 // 回归：面板采用「固定标题栏 + 内部滚动 body」两段式（不是 sticky 悬浮）。
 assert.ok(
-  rows[0].text.includes('.dsbili-body') &&
-    rows[0].text.includes('#dsbili-panel > .dsbili-body') &&
+  rows[0].text.includes('.dsbili-shell') &&
+    rows[0].text.includes('.dsbili-main > .dsbili-body') &&
     rows[0].text.includes('#dsbili-panel') &&
     !rows[0].text.includes('position: sticky'),
-  '样式应为固定标题栏 + 内部滚动 body（标题栏不随内容滚动）',
+  '样式应为 App Shell（左导航 + 内容区内部滚动，标题栏不随内容滚动）',
 )
-// 面板固定高度（各标签页长度一致）+ 列表不再有内层滚动条（只保留 body 一个滚动条）
-assert.ok(rows[0].text.includes('height: min(78vh'), '面板应为固定高度（切换标签页长度一致）')
+// 面板固定高度（各视图长度一致）+ 列表不再有内层滚动条（只保留 body 一个滚动条）
+assert.ok(rows[0].text.includes('height: min(86vh'), '面板应为固定高度（切换视图长度一致）')
+assert.ok(rows[0].text.includes('.dsbili-nav') && rows[0].text.includes('.dsbili-pane'), '样式应包含左侧导航/面板样式')
+assert.ok(rows[0].text.includes('.dsbili-miniplayer') && rows[0].text.includes('.dsbili-episode-box'), '样式应包含 Mini Player/选集折叠区')
 assert.ok(
-  !/\.dsbili-list\s*\{[^}]*overflow-y:\s*auto/.test(rows[0].text),
-  '列表不应再有内层滚动条（避免双重滚动）',
+  rows[0].text.includes('.dsbili-rate-range') &&
+    rows[0].text.includes('.dsbili-episode-box[data-open="1"]') &&
+    rows[0].text.includes('max-height: none'),
+  '样式应包含倍速滑动条与自适应选集高度',
 )
+assert.ok(rows[0].text.includes('.dsbili-resize'), '样式应包含面板缩放手柄')
 assert.ok(rows[0].text.includes('.dsbili-account-state'), '样式应包含未登录状态文案')
 assert.ok(rows[0].text.includes('.dsbili-account-row'), '账号行应为左状态/右按钮布局')
 assert.ok(rows[2].text.includes('dsbili-launch'), '皮肤脚本应创建入口胶囊')
 assert.ok(rows[2].text.includes('Ctrl+Shift+B'), '皮肤脚本应带键盘入口')
 // 面板标签页 + 标题栏拖动：脚本/CSS 都要有对应实现
-assert.ok(rows[2].text.includes('dsbili-tab') && rows[2].text.includes('setTab'), '皮肤脚本应实现标签页切换')
+assert.ok(rows[2].text.includes('dsbili-navbtn') && rows[2].text.includes('setTab'), '皮肤脚本应实现视图切换')
 assert.ok(rows[2].text.includes('pointermove') && rows[2].text.includes('rememberPanelPos'), '皮肤脚本应实现面板标题栏拖动')
-assert.ok(rows[0].text.includes('.dsbili-tabs') && rows[0].text.includes('.dsbili-pane'), '样式应包含标签栏/面板样式')
+assert.ok(rows[0].text.includes('.dsbili-nav') && rows[0].text.includes('.dsbili-pane'), '样式应包含左侧导航/面板样式')
 assert.ok(rows[0].text.includes('cursor: move'), '标题栏应显示可拖动光标')
 
 // ② 起真服务器
@@ -189,6 +195,18 @@ const stPost = await (
 ).json()
 ok('state-post', stPost.ok === true && stPost.state.source === 'ranking', stPost.state)
 
+// report：未登录（临时 DSH_HOME 没有凭据）要优雅返回 needLogin，而不是 500
+const repPost = await (
+  await fetch(base + '/dsh-bili/report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ bvid: 'BV1GJ411x7h7', cid: 1, playedTime: 12, duration: 100 }),
+  })
+).json()
+ok('report needs login (graceful)', repPost.ok === false && repPost.needLogin === true, repPost)
+const repGet = await fetch(base + '/dsh-bili/report')
+ok('report rejects GET', repGet.status === 405, repGet.status)
+
 // ① config 应暴露 download 路由供客户端使用
 ok(
   'config exposes download routes',
@@ -254,6 +272,57 @@ ok('download unknown id returns 404', dlUnknown.ok === false && typeof dlUnknown
   ok('pickDashTracks default picks highest ≤1080', defaultPick && defaultPick.video.height === 1080)
   ok('pickDashTracks default audio is best bandwidth', defaultPick && defaultPick.audio.baseUrl === 'a128')
   ok('pickDashTracks null on empty dash', pickDashTracks({ video: [], audio: [] }, {}) === null)
+  // 弹幕解析：超过上限时按时间均匀抽样（回归：曾只保留前 2000 条，长剧后段「没有弹幕」）
+  {
+    const dmXml = Array.from(
+      { length: 5000 },
+      (_, i) => `<d p="${(i / 10).toFixed(1)},1,25,16777215">dm${i}</d>`,
+    ).join('')
+    const dmList = parseDanmakuXml(dmXml, 1000)
+    ok(
+      'danmaku sampling covers whole timeline',
+      dmList.length === 1000 && dmList[0].t < 1 && dmList[dmList.length - 1].t > 450,
+      { n: dmList.length, first: dmList[0].t, last: dmList[dmList.length - 1].t },
+    )
+  }
+  // seg.so（官方网页同款分段 protobuf）解析
+  {
+    const varint = (n) => {
+      const out = []
+      let v = n
+      do {
+        let b = v & 0x7f
+        v = Math.floor(v / 128)
+        if (v > 0) b |= 0x80
+        out.push(b)
+      } while (v > 0)
+      return Buffer.from(out)
+    }
+    const tag = (field, wire) => varint(field * 8 + wire)
+    const text = Buffer.from('测试弹幕')
+    const elem = Buffer.concat([
+      tag(1, 0),
+      varint(123),
+      tag(2, 0),
+      varint(12340),
+      tag(3, 0),
+      varint(1),
+      tag(4, 0),
+      varint(25),
+      tag(5, 0),
+      varint(16777215),
+      tag(7, 2),
+      varint(text.length),
+      text,
+    ])
+    const reply = Buffer.concat([tag(1, 2), varint(elem.length), elem])
+    const segList = parseDanmakuSeg(reply)
+    ok(
+      'seg.so protobuf parses danmaku elems',
+      segList.length === 1 && Math.abs(segList[0].t - 12.34) < 0.001 && segList[0].text === '测试弹幕' && segList[0].color === 16777215,
+      segList,
+    )
+  }
   // findFfmpeg：DSH_BILI_FFMPEG 显式指定的路径应被采用
   const fakeFf = path.join(TMP_HOME, 'ffmpeg-fake.exe')
   fsx.writeFileSync(fakeFf, '')
@@ -828,6 +897,13 @@ try {
       { ep: free.epId, hd: free.hd, v: free.videoTracks?.length, a: free.audioTracks?.length },
     )
     ok(
+      'pgc play exposes support_formats with official quality names',
+      Array.isArray(free.supportFormats) &&
+        free.supportFormats.length > 0 &&
+        free.supportFormats.every((f) => Number(f.quality) > 0 && !!String(f.new_description || f.description || '').trim()),
+      { n: free.supportFormats && free.supportFormats.length, labels: free.supportFormats && free.supportFormats.map((f) => f.new_description) },
+    )
+    ok(
       'pgc free episode media urls carry ep (not bvid)',
       String(free.src).includes(`ep=${FREE_EP}`) &&
         free.videoTracks.every((t) => String(t.media).includes(`ep=${FREE_EP}`) && String(t.media).includes(`cid=${FREE_CID}`)),
@@ -946,6 +1022,33 @@ try {
     )
   } else {
     console.log('SKIP pgc section episode e2e（网络/风控）:', secPlay.error || JSON.stringify(secPlay).slice(0, 160))
+  }
+}
+
+// ⑥' UGC 合集/播放列表：单 P 视频也可能属于 UP 主合集，view.ugc_season 要透传给前端。
+{
+  const coll = await (await fetch(base + '/dsh-bili/play?bvid=BV1vFkWzUESQ')).json()
+  if (coll.ok === true && coll.season && Array.isArray(coll.season.episodes)) {
+    ok(
+      'BV ugc_season collection exposed',
+      coll.season.episodes.length > 1 &&
+        coll.season.episodes.every((e) => e.bvid && e.title) &&
+        coll.season.episodes.some((e) => e.bvid === 'BV1vFkWzUESQ'),
+      { title: coll.season.title, n: coll.season.episodes.length },
+    )
+  } else {
+    console.log('SKIP BV ugc_season e2e（网络/风控/无合集）:', coll.error || JSON.stringify(coll).slice(0, 160))
+  }
+  // 未开播季（ss358611）应像 B 站网页一样回退到第一个 PV，而不是让连播随机跳一支。
+  const unair = await (await fetch(base + '/dsh-bili/play?ss=358611&hd=0&p=1')).json()
+  if (unair.ok === true && unair.section === true) {
+    ok(
+      'unreleased season falls back to first PV',
+      unair.sectionFallback === true && unair.epId > 0 && /PV|预告|花絮/.test(String(unair.epTitle || '')),
+      { epTitle: unair.epTitle, epId: unair.epId },
+    )
+  } else {
+    console.log('SKIP unreleased-season PV fallback e2e（网络/风控/已上线）:', unair.error || JSON.stringify(unair).slice(0, 160))
   }
 }
 
