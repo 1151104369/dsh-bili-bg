@@ -3117,35 +3117,6 @@
     if (dashPlayer !== null && Date.now() - lastLiveDiag > 5000) {
       lastLiveDiag = Date.now()
       try {
-        // 圆点计算样式探针(排障用)+ 原生 thumb 的计算样式(验证双保险隐藏)
-        var probe = null
-        try {
-          var cs = doc.defaultView && doc.defaultView.getComputedStyle ? doc.defaultView.getComputedStyle(progressThumb) : null
-          var r = progressThumb.getBoundingClientRect()
-          var ncs = null
-          try {
-            ncs = doc.defaultView.getComputedStyle(progressRange, '::-webkit-slider-thumb')
-          } catch (e3) {
-            ncs = null
-          }
-          probe = {
-            cls: String(progressThumb.className),
-            radius: cs ? cs.borderRadius : null,
-            margin: cs ? cs.margin : null,
-            w: cs ? cs.width : null,
-            h: cs ? cs.height : null,
-            pos: cs ? cs.position : null,
-            left: cs ? cs.left : null,
-            bg: cs ? cs.backgroundColor : null,
-            bgImage: cs ? cs.backgroundImage : null,
-            rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
-            native: ncs
-              ? { w: ncs.width, h: ncs.height, opacity: ncs.opacity, radius: ncs.borderRadius, bg: ncs.backgroundColor, appearance: ncs.webkitAppearance }
-              : 'no-cs',
-          }
-        } catch (e2) {
-          probe = { err: String(e2 && e2.message) }
-        }
         // live 遥测合并而非覆盖:保留最近一次 fallback/fetch-fallback-rel 的 reason/phase,
         // 否则排障关键信息 5s 后就被抹掉。
         var prevDiag = st.hdDiag || {}
@@ -3181,7 +3152,6 @@
             stepMs: dmStepMs,
           },
           diag: dashPlayer.diag(),
-          thumbProbe: probe,
           frames: {
             dropped: droppedNow,
             total: q ? q.totalVideoFrames : null,
