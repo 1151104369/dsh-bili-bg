@@ -26,6 +26,8 @@ import {
   openDashMedia,
   openPgcMedia,
   openPgcSingle,
+  resolveDashUrls,
+  resolvePgcDashUrls,
   parseBiliInput,
   resolveBvid,
   resolveBvidHd,
@@ -50,6 +52,7 @@ import { fetchDanmaku } from './lib/danmaku.js'
 import { reportHeartbeat } from './lib/report.js'
 import { checkUpdate, REPO_URL, REPO_OWNER, REPO_NAME, safeExternalUrl } from './lib/update.js'
 import { BOOTSTRAP_GLOBAL, buildInjectionRows } from './lib/injections.js'
+import { openParallelRange } from './lib/rangestream.js'
 
 export { BOOTSTRAP_GLOBAL, ROUTE_PREFIX }
 
@@ -59,7 +62,7 @@ export const name = 'dsh-bili-bg'
 export const inject = []
 
 /** 与 package.json 的 version 保持一致。 */
-export const VERSION = '0.16.0'
+export const VERSION = '0.16.1'
 
 const CONFIG_ROUTE = `${ROUTE_PREFIX}/config.json`
 const PLAY_ROUTE = `${ROUTE_PREFIX}/play`
@@ -466,13 +469,36 @@ export function apply(ctx) {
             // 所以这里仍带 cookie 重解析一次（有 90s 缓存兜底）；CDN 本身靠 Referer。
             // PGC 单文件（会员试看）也要 cookie：平台按登录态决定给不给试看片段。
             const cookie = kind || ep ? buildCookieHeader(homeDir) : ''
-            const task = ep
-              ? kind && idx !== null
+            const isTrack = !!kind && idx !== null
+            const singleTrack = () =>
+              ep
                 ? openPgcMedia(ep, cid, kind, idx, range, cookie, qn || undefined)
-                : openPgcSingle(ep, cid, range, cookie, qn || undefined)
-              : kind && idx !== null
-                ? openDashMedia(bvid, cid, kind, idx, range, cookie, qn || undefined)
-                : openMediaStream(bvid, cid, range)
+                : openDashMedia(bvid, cid, kind, idx, range, cookie, qn || undefined)
+            let task
+            if (isTrack) {
+              // B 站对单条连接限速（4K HDR 单连接 ~12Mbps，低于 15.6Mbps 码率 → 拖完进度缓冲
+              // 长不起来；HDR 轨的 baseUrl 还会被 302 到 0.1~2Mbps 的 PCDN）。官方网页靠 P2P/
+              // 多连接加速绕开；宿主这边把剩余字节拆成有界 Range 分块、用 3 条连接并行拉再按序
+              // 拼回同一条流。init/sidx 探针这类有界小请求也走这里，主要是为了跳过 PCDN 慢线。
+              const hasByteRange = /^bytes=\d+-\d*$/i.test(String(range || '').trim())
+              if (hasByteRange && process.env.DSH_BILI_NO_PARALLEL !== '1') {
+                const pick = ep
+                  ? resolvePgcDashUrls(ep, cid, kind, idx, cookie, qn || undefined)
+                  : resolveDashUrls(bvid, cid, kind, idx, cookie, qn || undefined)
+                task = pick
+                  .then((src) =>
+                    src && src.urls && src.urls.length
+                      ? openParallelRange(src.urls, range, { concurrency: 3, chunkSize: 2 * 1024 * 1024 })
+                      : null,
+                  )
+                  .catch(() => null)
+                  .then((parallel) => parallel || singleTrack())
+              } else {
+                task = singleTrack()
+              }
+            } else {
+              task = ep ? openPgcSingle(ep, cid, range, cookie, qn || undefined) : openMediaStream(bvid, cid, range)
+            }
             task
               .then((upstream) => {
                 if (!upstream || upstream.error) {

@@ -1,6 +1,6 @@
 {
   "name": "dsh-bili-bg",
-  "version": "0.16.0",
+  "version": "0.16.1",
   "description": "把 B 站视频/番剧/电影当作可控的全屏背景，边工作边看：BV 号/链接/番剧 ep·ss·md 即播，支持登录高清、分P/选集、番剧列表（正在追/最近更新/索引）、试看标注、弹幕、下载与连播。",
   "type": "module",
   "main": "index.js",
@@ -34,8 +34,8 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node tests/client.mjs && node tests/mse.mjs",
-    "test:all": "node tests/client.mjs && node tests/mse.mjs && node tests/smoke.mjs",
+    "test": "node tests/client.mjs && node tests/mse.mjs && node tests/rangestream.mjs",
+    "test:all": "node tests/client.mjs && node tests/mse.mjs && node tests/rangestream.mjs && node tests/smoke.mjs",
     "release": "node scripts/release.mjs"
   },
   "keywords": [

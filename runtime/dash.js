@@ -647,10 +647,31 @@
     var horizon = Number(opts.horizon) || 180
     var evictBehind = Number(opts.evictBehind) || 60
     // 停滞看门狗/重试参数(可注入,单测用快值):stallMs=无字节判停滞阈值,
-    // retryDelayMs=重拉前等待,tickMs=看门狗轮询周期(与 evict 共用定时器)。
+    // retryDelayMs=重拉前等待,tickMs=看门狗轮询周期(evict 的回收节奏独立按 evictEveryMs 算)。
     var stallMs = Number(opts.stallMs) > 0 ? Number(opts.stallMs) : 20000
     var retryDelayMs = Number(opts.retryDelayMs) > 0 ? Number(opts.retryDelayMs) : 700
-    var tickMs = Number(opts.tickMs) > 0 ? Number(opts.tickMs) : 5000
+    var tickMs = Number(opts.tickMs) > 0 ? Number(opts.tickMs) : 500
+    // 缓冲饿死看门狗：播放头之后不足 0.5s 持续 starveMs 就重新 seek 回填。
+    // 但如果这期间还有字节进来（慢连接仍在组装 fragment），最多宽限到 starveHardMs，
+    // 避免把正在下载的 fragment 反复掐断、永远拼不完；starveProgressMs 是「还在进数据」的新鲜度。
+    var starveMs = Number(opts.starveMs) > 0 ? Number(opts.starveMs) : 1500
+    var starveHardMs = Number(opts.starveHardMs) > 0 ? Number(opts.starveHardMs) : 4000
+    var starveProgressMs = Number(opts.starveProgressMs) > 0 ? Number(opts.starveProgressMs) : 600
+    // 吞吐看门狗（rateWindowMs 墙钟滑动窗口内 feedChunk 实收字节折算吞吐；宿主并行流是 2MiB 一块的
+    // 突发投递，按单次 read 耗时算会把「等下一块」误判成慢）：
+    // rateWindowMs=窗口长度；rateHoldMs=连续低于码率多久才换连接；
+    // rateRatio=吞吐低于码率的这个比例算不足；rateMaxReconnects=连续换流仍无改善时的上限。
+    var rateWindowMs = Number(opts.rateWindowMs) > 0 ? Number(opts.rateWindowMs) : 1500
+    var rateHoldMs = Number(opts.rateHoldMs) > 0 ? Number(opts.rateHoldMs) : 500
+    var rateRatio = Number(opts.rateRatio) > 0 ? Number(opts.rateRatio) : 0.75
+    var rateMaxReconnects = Number(opts.rateMaxReconnects) > 0 ? Number(opts.rateMaxReconnects) : 3
+    // seek 落地要带余量：目标点被两轨覆盖后，还要求目标之后「两轨交集」连续可播至少 seekLandAheadSec 秒
+    // 才把 currentTime 落过去。目标常落在 5s 分片的后半截，只剩 0~2s 余量；一落地就播、下一片还没到 →
+    // 播一下就卡。宁可多等不到一片的时间带着余量起播；最多等 seekLandMaxWaitMs，慢连接不干等。
+    var seekLandAheadSec = Number(opts.seekLandAheadSec) > 0 ? Number(opts.seekLandAheadSec) : 4
+    var seekLandMaxWaitMs = Number(opts.seekLandMaxWaitMs) > 0 ? Number(opts.seekLandMaxWaitMs) : 3000
+    // 正常缓冲回收周期：remove 会让 MSE 解码器短暂重置，4K/HDR 下越少越好（30s）。
+    var evictEveryMs = Number(opts.evictEveryMs) > 0 ? Number(opts.evictEveryMs) : 30000
 
     var destroyed = false
     var mediaSource = null
@@ -659,7 +680,7 @@
     var order = ['video', 'audio']
     var pendingSeek = null
     var evictTimer = null
-    var evictTick = 0
+    var lastEvictAt = 0
     // 最近发生的关键动作（seek/回收/配额/读结束…），排障用；随 diag() 输出到 state.hdDiag
     var actionLog = []
     function logAct(e) {
@@ -814,6 +835,13 @@
           fetchToken: 0,
           firstAppend: false,
           triedOpen: false,
+          // 播放码率（bps，来自 tracks.*.bandwidth；没有则不做吞吐判定）
+          bandwidth: Number(spec.bandwidth) || 0,
+          // 吞吐遥测：最近 rateWindowMs 内每次 feedChunk 收到的字节（按墙钟打点，{at,bytes}）
+          rateWin: [],
+          lastReadActivityAt: 0,
+          lowRateSince: 0,
+          slowReconnects: 0,
         }
         ts.scan = makeScanner(0, function (off, t) {
           ts.segIndex.push({ off: off, t: t })
@@ -837,7 +865,8 @@
         if (pendingSeek !== null && state.video) {
           var target = pendingSeek
           if (covers(state.video, target) && (!state.audio || covers(state.audio, target))) {
-            applyPendingSeek()
+            // 覆盖了也先别急着落地：等目标后面攒出一点可播余量（见 pendingSeekCanLand）
+            if (pendingSeekCanLand(target)) applyPendingSeek()
           }
         }
       })
@@ -1107,6 +1136,10 @@
       var token = (ts.fetchToken || 0) + 1
       ts.fetchToken = token
       ts.lastFetchFrom = fromOffset
+      // 新连接：吞吐统计从零开始（窗口只统计这次连接实际 feedChunk 进来的字节）
+      ts.rateWin = []
+      ts.lastReadActivityAt = 0
+      ts.lowRateSince = 0
       return fetchOnce(ts.spec.media, {
         cache: 'no-store',
         headers: { Range: 'bytes=' + fromOffset + '-' },
@@ -1225,18 +1258,88 @@
           fail('分轨停滞（' + Math.round((now - ts.lastBytesAt) / 1000) + 's 无数据）')
           return
         }
-        // 令牌 +1：让悬着的旧读循环全部作废（其 rejection 走 stale 被忽略，不误报）。
-        ts.fetchToken = (ts.fetchToken || 0) + 1
-        // 挂死的 body 流必须显式 cancel,否则 Chromium 会一直持有这条僵尸连接
-        // (反复停滞会累积多条,持续耗内存/带宽)。
-        try {
-          if (ts.reader && ts.reader.cancel) ts.reader.cancel()
-        } catch (e) {
-          /* ignore */
+        resumeTrackStream(ts, abortTrackStream(ts), '停滞无数据')
+      }
+    }
+
+    /**
+     * 掐掉当前连接（不降级）：令牌 +1 让悬着的旧读循环全部作废（其 rejection/结果走 stale 被忽略），
+     * 挂死的 body 流必须显式 cancel，否则 Chromium 会一直持有这条僵尸连接（反复重拉会累积多条）。
+     * 返回新 token，供 resumeTrackStream / startTrackFetch 的调用方使用。
+     */
+    function abortTrackStream(ts) {
+      ts.fetchToken = (ts.fetchToken || 0) + 1
+      try {
+        if (ts.reader && ts.reader.cancel) ts.reader.cancel()
+      } catch (e) {
+        /* ignore */
+      }
+      ts.reader = null
+      ts.expectingData = false
+      return ts.fetchToken
+    }
+
+    /**
+     * 最近 rateWindowMs（墙钟滑动窗口）内实际收到的字节折算的吞吐，单位 bps。
+     *
+     * 为什么按墙钟窗口、而不是按「单次 read() 的耗时」：宿主现在用多连接并行流拉 HDR，给浏览器的是
+     * 2MiB 一块的**突发**投递 —— 一次 read 可能等 0.5s 才到一小片、剩下 2MiB 瞬间到齐（耗时 0ms）。
+     * 按单次 read 的耗时算会把「等下一块的时间」全记到那一小片头上 → 误判吞吐不足 → 换流 → 卡一下。
+     * 按墙钟窗口算，突发投递的平均速率就是真实吞吐（2MiB/0.5s ≈ 33Mbps）。
+     *
+     * 窗口里没有字节、而且这段时间也没有在途读（例如一直卡在 append）→ 返回 null 不判定，
+     * 避免把「没在读」误当成「读得慢」。
+     */
+    function currentThroughput(ts, now) {
+      var w = ts.rateWin || []
+      var cutoff = now - rateWindowMs
+      var bytes = 0
+      for (var i = w.length - 1; i >= 0; i -= 1) {
+        if (w[i].at < cutoff) break
+        bytes += w[i].bytes
+      }
+      if (bytes === 0 && (!ts.lastReadActivityAt || now - ts.lastReadActivityAt > rateWindowMs)) return null
+      return (bytes * 8000) / rateWindowMs
+    }
+
+    /**
+     * 吞吐看门狗：最近窗口的吞吐连续 rateHoldMs 低于播放码率的 rateRatio → 主动掐掉当前连接并
+     * 原地续传（换一条 CDN 连接），不等缓冲耗光出现 waiting。只在真正播放、且该轨有活跃读循环时
+     * 判定（背压等待/暂停/seek 回填的 probe 阶段都不算）。所有有码率信息的轨都看（视频为主）。
+     * 连续换流 rateMaxReconnects 次仍没改善就停手，交给缓冲/停滞看门狗，避免对慢网络无限重连。
+     */
+    function checkThroughput() {
+      if (destroyed) return
+      var playing = video && video.paused !== true && video.ended !== true
+      var now = Date.now()
+      for (var i = 0; i < order.length; i += 1) {
+        var ts = state[order[i]]
+        if (!ts) continue
+        if (!playing || !ts.reader || ts.expectingData !== true || !(ts.bandwidth > 0)) {
+          ts.lowRateSince = 0
+          continue
         }
-        ts.reader = null
-        ts.expectingData = false
-        resumeTrackStream(ts, ts.fetchToken, '停滞无数据')
+        var bps = currentThroughput(ts, now)
+        if (bps === null) {
+          ts.lowRateSince = 0
+          continue
+        }
+        if (bps >= ts.bandwidth * rateRatio) {
+          // 吞吐恢复正常
+          ts.lowRateSince = 0
+          ts.slowReconnects = 0
+          continue
+        }
+        if (!ts.lowRateSince) {
+          ts.lowRateSince = now
+          continue
+        }
+        if (now - ts.lowRateSince < rateHoldMs) continue
+        if ((ts.slowReconnects || 0) >= rateMaxReconnects) continue
+        ts.slowReconnects = (ts.slowReconnects || 0) + 1
+        ts.lowRateSince = 0
+        logAct('slow-rate')
+        resumeTrackStream(ts, abortTrackStream(ts), '吞吐不足')
       }
     }
 
@@ -1261,9 +1364,11 @@
 
     /**
      * 播放卡在缓冲空洞：播放头之后几乎没数据（或播放头已不在任何 ready 区间），
-     * 且持续 4s 没有推进 → 从当前位置重新 seek 回填。
+     * 持续 starveMs（默认 1.5s）没有推进 → 从当前位置重新 seek 回填。
+     * 若这期间仍有字节进来（慢连接正在组装下一个 fragment），宽限到 starveHardMs（默认 4s）：
+     * 立刻掐断会丢掉半截 fragment，慢连接下可能永远拼不完（比多等一会儿更糟）。
      * 典型场景：seek 到远处后又拖回旧缓冲，旧 range 覆盖目标但末端就在眼前，
-     * 后面一段从没被读取过 → 播完这点就永久停住。
+     * 后面一段从没被读取过 → 播完这点就永久停住；以及换到的 CDN 连接不吐数据。
      */
     var starveSince = 0
     function checkBufferStarvation() {
@@ -1294,7 +1399,11 @@
         starveSince = now
         return
       }
-      if (now - starveSince < 4000) return
+      var elapsed = now - starveSince
+      if (elapsed < starveMs) return
+      // 数据还在进来：给它把当前 fragment 下完的宽限，但不超过硬上限。
+      var vts = state.video
+      if (elapsed < starveHardMs && vts && vts.lastBytesAt && now - vts.lastBytesAt < starveProgressMs) return
       starveSince = 0
       logAct('starve-seek')
       seekTo(t + 0.05)
@@ -1323,9 +1432,11 @@
           return
         }
         ts.expectingData = true
+        ts.lastReadActivityAt = Date.now()
         ts.reader.read().then(
           function (r) {
             if (stale()) return
+            ts.lastReadActivityAt = Date.now()
             if (r.done) {
               ts.reader = null
               ts.readDone = true
@@ -1341,7 +1452,7 @@
             // 被后续 seek 取消/顶替的读循环，其 rejection 不应触发降级；
             // 真正的断流走原地续传：有新字节就清零计数，连续拉不到才降级。
             if (stale()) return
-            // 先把死流的句柄/期望位清掉:否则 5s tick 会把这条已死流再判一次停滞
+            // 先把死流的句柄/期望位清掉:否则下一个 tick 会把这条已死流再判一次停滞
             // (会计被污染,fail 阈值提前),停滞看门狗也可能对着旧 reader 操作。
             ts.reader = null
             ts.expectingData = false
@@ -1360,6 +1471,10 @@
       ts.streamRetries = 0
       ts.stallCount = 0
       ts.lastBytesAt = Date.now() // 停滞看门狗的活性心跳
+      // 吞吐看门狗的滑动窗口：按实际 feedChunk 的字节与墙钟打点（突发投递也按平均值算）
+      ts.rateWin.push({ at: ts.lastBytesAt, bytes: bytes.length })
+      var winCut = ts.lastBytesAt - rateWindowMs * 2
+      while (ts.rateWin.length > 1 && ts.rateWin[0].at < winCut) ts.rateWin.shift()
       try {
         ts.scan.feed(bytes) // 建 moof 时间索引（seek 用）
       } catch (e) {
@@ -1461,6 +1576,7 @@
 
     function scheduleEvict() {
       if (evictTimer !== null) return
+      lastEvictAt = Date.now()
       evictTimer = global.setInterval(function () {
         if (destroyed) {
           clearInterval(evictTimer)
@@ -1470,11 +1586,14 @@
         checkStreamStall() // 停滞看门狗：暂停时拉流挂死也要能自愈，不挑播放状态
         checkPendingSeekStall() // seek 后 pendingSeek 一直没落地也要能自愈
         checkBufferStarvation() // 卡在缓冲空洞（播放头之后没数据）→ 重新 seek 回填
-        // 配额回收每 15s 一次即可：每 5s remove 一次会让 MSE 解码器频繁重置，
-        // 4K/HDR 下表现为「规律性」的短暂卡顿/掉帧。
-        evictTick += 1
-        // 30s 回收一次（原来 15s）：remove 会让 MSE 解码器短暂重置，4K/HDR 下越少越好
-        if (video && !video.paused && evictTick % 6 === 0) evictSymmetrically()
+        checkThroughput() // 吞吐连续低于码率 → 主动换连接，不等缓冲耗光出现 waiting
+        // 配额回收仍每 30s 一次，与看门狗轮询周期解耦（轮询缩到 0.5s 是为了更快响应饿死；
+        // 若跟着每 6 个 tick 回收一次会变成 3s 一次 remove，4K/HDR 下解码器会被频繁重置）。
+        var now = Date.now()
+        if (video && !video.paused && now - lastEvictAt >= evictEveryMs) {
+          lastEvictAt = now
+          evictSymmetrically()
+        }
       }, tickMs)
     }
 
@@ -1485,6 +1604,8 @@
     var queuedSeek = null
     var pendingSeekSince = 0
     var pendingSeekRetries = 0
+    // 两轨第一次覆盖 pendingSeek 目标的时刻（用于 seekLandMaxWaitMs 的兜底）
+    var pendingSeekCoveredAt = 0
 
     function seekTo(t, isRetry) {
       var target = clamp(Number(t) || 0, 0, duration > 0 ? duration : 1e9)
@@ -1501,6 +1622,7 @@
       queuedSeek = null
       if (!state.video) {
         pendingSeek = target
+        pendingSeekCoveredAt = 0
         return
       }
       var seekAheadV = bufferedAhead(state.video, target)
@@ -1523,6 +1645,7 @@
         if (pendingSeek !== null) {
           pendingSeek = null
           pendingSeekSince = 0
+          pendingSeekCoveredAt = 0
         }
         notifySeeked(target)
         pendingSeekRetries = 0
@@ -1535,6 +1658,7 @@
       seeking = true
       pendingSeek = target
       pendingSeekSince = Date.now()
+      pendingSeekCoveredAt = 0
       var v = state.video
       var a = state.audio
       var waits = []
@@ -1635,11 +1759,30 @@
         })
     }
 
+    /**
+     * pendingSeek 目标已被两轨覆盖之后，是否已经可以「带着余量落地」：
+     *   · 目标之后两轨交集还连续可播 ≥ seekLandAheadSec 秒 → 可以；
+     *   · 已经接近片尾（后面没那么多内容可缓冲）→ 可以；
+     *   · 从第一次覆盖起已经等了 seekLandMaxWaitMs（连接慢/没有更多分片）→ 也别干等，落地。
+     * 不满足时返回 false，等下一次 updateend（后续分片 append 完）再判断。
+     */
+    function pendingSeekCanLand(target) {
+      var now = Date.now()
+      if (!pendingSeekCoveredAt) pendingSeekCoveredAt = now
+      if (duration > 0 && target >= duration - Math.max(seekLandAheadSec, 2) - 1) return true
+      var endV = bufferedRangeEndAt(state.video, target)
+      var endA = state.audio ? bufferedRangeEndAt(state.audio, target) : Infinity
+      var ahead = Math.min(endV, endA) - target
+      if (ahead >= seekLandAheadSec) return true
+      return now - pendingSeekCoveredAt >= seekLandMaxWaitMs
+    }
+
     function applyPendingSeek() {
       if (pendingSeek === null || !state.video) return
       var t = pendingSeek
       pendingSeek = null
       pendingSeekRetries = 0
+      pendingSeekCoveredAt = 0
       try {
         // 用 currentTime 精确定位（两轨在同一 media element 上，会一起跳转，天然同步）。
         video.currentTime = t
@@ -1739,11 +1882,17 @@
             stalls: ts.stallCount || 0,
             retries: ts.streamRetries || 0,
             reader: ts.reader ? 1 : 0,
+            // 吞吐看门狗遥测：当前窗口吞吐（kbps，样本不足为 null）/ 连续主动换流次数。
+            rateKbps: (function () {
+              var bps = currentThroughput(ts, Date.now())
+              return bps === null ? null : Math.round(bps / 1000)
+            })(),
+            slowReconnects: ts.slowReconnects || 0,
           }
         }
         out.pendingSeek = pendingSeek
         out.seeking = seeking
-        out.libVersion = '1.0.1'
+        out.libVersion = '1.0.2'
         out.log = actionLog.slice()
         return out
       },
@@ -1787,7 +1936,7 @@
   }
 
   global.__DSH_BILI_DASH__ = {
-    version: '1.0.1',
+    version: '1.0.2',
     supported: function () {
       try {
         return typeof global.MediaSource === 'function' && !!(global.URL && typeof global.URL.createObjectURL === 'function')

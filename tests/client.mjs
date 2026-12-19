@@ -806,6 +806,7 @@ ok('source falls back to popular after logout', api.state.source === 'popular', 
 
 // ── 重启续播：上次「暂停」退出，重启后也要把那个视频恢复回来（不能丢）──
 const recoverDoc = makeDocument()
+const recoverPlayCalls = []
 function recoverFetch(url, opts) {
   const u = String(url)
   let payload = {}
@@ -835,6 +836,7 @@ function recoverFetch(url, opts) {
             },
           }
   } else if (u.includes('/play')) {
+    recoverPlayCalls.push(u)
     payload = {
       ok: true,
       bvid: 'BV1GJ411x7h7',
@@ -873,11 +875,9 @@ const recoverRunner = new Function(
 const recoverApi = recoverRunner(recoverWin, recoverDoc, recoverFetch, setTimeout, clearTimeout, console)
 await new Promise((r) => setTimeout(r, 220))
 const recoverVideo = findById(recoverDoc.body, 'dsbili-video')
-ok('restores last video after restart even when paused', !!recoverApi.state.current && recoverApi.state.current.bvid === 'BV1GJ411x7h7', recoverApi.state.current && recoverApi.state.current.bvid)
-ok('restored video loads its src', !!recoverVideo && String(recoverVideo.src).includes('BV1GJ411x7h7'))
-ok('restored video stays paused (not autoplayed)', !!recoverVideo && recoverVideo.paused === true && recoverApi.state.playing === false)
-ok('restored volume applied to video element', !!recoverVideo && Math.abs(recoverVideo.volume - 0.35) < 0.001, recoverVideo && recoverVideo.volume)
-ok('restored video records resume position', recoverApi.state.pendingSeek === null || recoverApi.state.pendingSeek === 42)
+ok('focus-cold restart: video playback not loaded at all', recoverApi.state.current === null && recoverPlayCalls.length === 0, { current: !!recoverApi.state.current, playCalls: recoverPlayCalls.length })
+ok('focus-cold restart: no video element or backdrop created', !recoverVideo && !findById(recoverDoc.body, 'dsbili-backdrop'))
+ok('focus-cold restart: keeps saved resume position for later', recoverApi.state.pendingSeek === 42, recoverApi.state.pendingSeek)
 {
   const recoverSkipToggle = findById(recoverDoc.body, 'dsbili-skip-toggle')
   const recoverSkipAdToggle = findById(recoverDoc.body, 'dsbili-skip-ad-toggle')
@@ -899,10 +899,18 @@ ok('restored video records resume position', recoverApi.state.pendingSeek === nu
     { checked: recoverSkipToggle && recoverSkipToggle.checked, intro: recoverSkipIntro && recoverSkipIntro.value },
   )
 }
-// 专注模式重启恢复：状态保持 + 背景层仍是隐藏的（data-idle=1），不会把画面亮出来
+// 专注模式重启恢复：状态保持；视频播放部分在冷启动时不加载（上面已断言）；关闭专注后才加载保存的视频
 ok('focus mode restored after restart', recoverApi.state.focusOff === true)
-const recoverBackdrop = findById(recoverDoc.body, 'dsbili-backdrop')
-ok('focus mode keeps video hidden after restart', !!recoverBackdrop && recoverBackdrop.getAttribute('data-idle') === '1')
+recoverApi.focus()
+await new Promise((r) => setTimeout(r, 300))
+const recoverVideo2 = findById(recoverDoc.body, 'dsbili-video')
+ok(
+  'leaving focus after cold restart loads the saved video',
+  recoverPlayCalls.length === 1 && !!recoverApi.state.current && recoverApi.state.current.bvid === 'BV1GJ411x7h7' && !!recoverVideo2 && String(recoverVideo2.src).includes('BV1GJ411x7h7'),
+  { playCalls: recoverPlayCalls.length, src: recoverVideo2 && String(recoverVideo2.src) },
+)
+ok('leaving focus applies volume and plays', !!recoverVideo2 && Math.abs(recoverVideo2.volume - 0.35) < 0.001 && recoverVideo2.paused === false, recoverVideo2 && { vol: recoverVideo2.volume, paused: recoverVideo2.paused })
+ok('leaving focus restores the saved position', recoverApi.state.pendingSeek === 42, recoverApi.state.pendingSeek)
 recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程不退出
 
 // ── 登录后高清（DASH+MSE）：开关 + 分轨清晰度 + 回退路径 ──
@@ -2029,6 +2037,7 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   const pgcDownBodies = []
   const pgcBlobRanges = []
   let pgcLastState = null
+  let pgcAccountResumeTime = 0
   const PGC_EPS = [
     { page: 1, epId: 123, cid: 9001, epLabel: '第1话', longTitle: '试炼', part: '第1话 试炼', duration: 1425, badge: '', badgeText: '' },
     { page: 2, epId: 124, cid: 9002, epLabel: '第2话', longTitle: '出发', part: '第2话 出发', duration: 1430, badge: '会员', badgeText: '会员' },
@@ -2174,6 +2183,11 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
           src: '/dsh-bili/media?ep=' + ep + '&cid=' + page.cid,
         }
       }
+    }
+    // 模拟宿主按账号观看进度选回了上次看的那一集（带 resumeTime）
+    if (pgcAccountResumeTime > 0 && u.includes('/play') && payload && payload.pgc === true && !payload.section) {
+      payload.accountResume = true
+      payload.resumeTime = pgcAccountResumeTime
     }
     return Promise.resolve({ json: () => Promise.resolve(payload) })
   }
@@ -2617,6 +2631,25 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   // 续播状态要落 epId（bvid 为空，不能丢）
   await new Promise((r) => setTimeout(r, 700))
   ok('pgc state persists epId for resume', !!pgcLastState && pgcLastState.epId === 123 && pgcLastState.pgc === true, pgcLastState)
+
+  // 账号观看进度续播：宿主从季入口（ss/md）选回了账号上次看的那一集并带回观看秒数 → 客户端
+  // 要把 pendingSeek 设成该秒数（由 startDash ready / 单文件 canplay 消费），不再从 0 开始。
+  {
+    pgcAccountResumeTime = 77
+    pgcApi.play('ss500')
+    await new Promise((r) => setTimeout(r, 200))
+    ok(
+      'account progress resume: client seeks to host resumeTime',
+      pgcApi.state.pendingSeek === 77,
+      { pendingSeek: pgcApi.state.pendingSeek, accountResume: pgcApi.state.current && pgcApi.state.current.accountResume },
+    )
+    ok(
+      'account progress resume: current carries resume flags',
+      !!pgcApi.state.current && pgcApi.state.current.accountResume === true && pgcApi.state.current.resumeTime === 77,
+      pgcApi.state.current && { a: pgcApi.state.current.accountResume, t: pgcApi.state.current.resumeTime },
+    )
+    pgcAccountResumeTime = 0
+  }
   pgcApi.teardown()
 }
 

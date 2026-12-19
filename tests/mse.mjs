@@ -1524,6 +1524,538 @@ ok('supported() false without MediaSource', dash.supported() === false)
     if (savedURL6 !== undefined) globalThis.URL = savedURL6
     else delete globalThis.URL
   }
+  // ── 吞吐看门狗:连接持续低于播放码率 → 不等缓冲耗光就主动换连接;快连接不能误换 ──
+  {
+    const savedMS7 = globalThis.MediaSource
+    const savedURL7 = globalThis.URL
+    function MS7() {
+      const ms = {
+        readyState: 'open',
+        duration: NaN,
+        listeners: {},
+        addEventListener(t, h) {
+          ;(ms.listeners[t] = ms.listeners[t] || []).push(h)
+        },
+        removeEventListener() {},
+        addSourceBuffer() {
+          const sb = {
+            updating: false,
+            buffered: { length: 0, start: () => 0, end: () => 0 },
+            listeners: {},
+            addEventListener(t, h) {
+              ;(sb.listeners[t] = sb.listeners[t] || []).push(h)
+            },
+            removeEventListener() {},
+            appendBuffer() {
+              sb.updating = true
+              setTimeout(() => {
+                sb.updating = false
+                ;(sb.listeners.updateend || []).forEach((h) => h())
+              }, 0)
+            },
+            remove() {},
+            abort() {},
+          }
+          return sb
+        },
+        endOfStream() {},
+      }
+      setTimeout(() => (ms.listeners.sourceopen || []).forEach((h) => h()), 0)
+      return ms
+    }
+    globalThis.MediaSource = MS7
+    globalThis.URL = { createObjectURL: () => 'blob:rate', revokeObjectURL() {} }
+    const initV7 = join(box('ftyp', ascii('isom')), box('moov', box('trak', box('mdia', mdhd(16000)))))
+    // delayMs=每块数据要读多久、chunkBytes=每块大小。8Mbps 码率下:
+    //   60ms/4KB ≈ 0.55Mbps ≪ 码率(慢连接); 2ms/64KB ≈ 260Mbps ≫ 码率(健康连接,留足抖动余量)。
+    async function runRate(delayMs, chunkBytes) {
+      const frag7 = join(moofWithDecode(16000 * 1), box('mdat', new Uint8Array(chunkBytes).fill(9)))
+      const streamRanges = []
+      let fallback7 = null
+      const player7 = dash.create({
+        // 播放头固定 10s、buffered 为空:不会触发背压/饿死(starveMs 调大排除干扰),读循环一直跑
+        video: { currentTime: 10, paused: false, fastSeek() {}, play() {}, set src(u) {}, get src() { return '' } },
+        duration: 600,
+        horizon: 5,
+        evictBehind: 3,
+        tickMs: 20,
+        stallMs: 100000,
+        retryDelayMs: 20,
+        starveMs: 100000,
+        rateWindowMs: 120,
+        rateHoldMs: 40,
+        rateRatio: 0.75,
+        rateMaxReconnects: 3,
+        tracks: {
+          video: { media: '/m?kind=video', mimeType: 'video/mp4', codecs: 'avc1.640028', bandwidth: 1500000 },
+        },
+        fetchFn: (url, init) => {
+          const range = String((init && init.headers && init.headers.Range) || '')
+          if (range.indexOf('bytes=0-') === 0) {
+            return Promise.resolve({
+              ok: true,
+              status: 206,
+              headers: { get: () => String(initV7.length), has: () => true },
+              arrayBuffer: () => Promise.resolve(Uint8Array.from(initV7)),
+            })
+          }
+          streamRanges.push(range)
+          let n = 0
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => '', has: () => true },
+            body: {
+              getReader() {
+                return {
+                  read() {
+                    n += 1
+                    if (n > 800) return Promise.resolve({ done: true })
+                    return new Promise((resolve) => setTimeout(() => resolve({ done: false, value: Uint8Array.from(frag7) }), delayMs))
+                  },
+                  cancel() {},
+                }
+              },
+            },
+          })
+        },
+        onFallback: (r) => {
+          fallback7 = r
+        },
+      })
+      player7.load()
+      await sleep(900)
+      const diag = player7.diag()
+      player7.destroy()
+      return { streamRanges, fallback7, diag }
+    }
+
+    const slow = await runRate(60, 4096)
+    const slowActs = slow.diag.log.filter((a) => a.e === 'slow-rate').length
+    ok('slow throughput triggers proactive reconnect before buffer drains', slowActs >= 1 && slow.streamRanges.length >= 2, {
+      slowActs,
+      ranges: slow.streamRanges.length,
+      rateKbps: slow.diag.video ? slow.diag.video.rateKbps : null,
+    })
+    ok(
+      'throughput reconnect resumes from a byte offset (not re-downloading from 0)',
+      !!slow.diag.video && slow.diag.video.lastFetchFrom > initV7.length,
+      slow.diag.video && slow.diag.video.lastFetchFrom,
+    )
+    ok('throughput reconnect does not degrade quality', slow.fallback7 === null, slow.fallback7)
+    ok(
+      'throughput reconnect is capped when every connection stays slow',
+      slow.diag.video && slow.diag.video.slowReconnects <= 3,
+      slow.diag.video && slow.diag.video.slowReconnects,
+    )
+
+    const fast = await runRate(2, 65536)
+    const fastActs = fast.diag.log.filter((a) => a.e === 'slow-rate').length
+    ok('healthy throughput does not trigger reconnects', fastActs === 0 && fast.streamRanges.length === 1, {
+      slowActs: fastActs,
+      ranges: fast.streamRanges.length,
+    })
+
+    // ── 宿主多连接并行流是「突发投递」：等 ~300ms 后一次到 256KB（16×16KB 瞬间到齐）。
+    //    按单次 read 的耗时算会把等待记到第一小片头上（16KB/300ms≈0.44Mbps→误判慢）；
+    //    按墙钟窗口算，这 256KB/0.3s≈7Mbps 是健康吞吐，不能触发 slow-rate 换流。──
+    {
+      const fragBurst = join(moofWithDecode(16000 * 1), box('mdat', new Uint8Array(16 * 1024).fill(7)))
+      let burstStarts = 0
+      let fallback7b = null
+      const player7b = dash.create({
+        video: { currentTime: 10, paused: false, fastSeek() {}, play() {}, set src(u) {}, get src() { return '' } },
+        duration: 600,
+        horizon: 5,
+        evictBehind: 3,
+        tickMs: 20,
+        stallMs: 100000,
+        retryDelayMs: 20,
+        starveMs: 100000,
+        rateWindowMs: 120,
+        rateHoldMs: 40,
+        rateRatio: 0.75,
+        rateMaxReconnects: 3,
+        tracks: {
+          video: { media: '/m?kind=video', mimeType: 'video/mp4', codecs: 'avc1.640028', bandwidth: 1500000 },
+        },
+        fetchFn: (url, init) => {
+          const range = String((init && init.headers && init.headers.Range) || '')
+          if (range.indexOf('bytes=0-') === 0) {
+            return Promise.resolve({
+              ok: true,
+              status: 206,
+              headers: { get: () => String(initV7.length), has: () => true },
+              arrayBuffer: () => Promise.resolve(Uint8Array.from(initV7)),
+            })
+          }
+          burstStarts += 1
+          let nextBurstAt = 0
+          let left = 0
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => '', has: () => true },
+            body: {
+              getReader() {
+                return {
+                  read() {
+                    if (left > 0) {
+                      left -= 1
+                      return Promise.resolve({ done: false, value: Uint8Array.from(fragBurst) })
+                    }
+                    const now = Date.now()
+                    const wait = Math.max(0, nextBurstAt - now)
+                    nextBurstAt = now + wait + 300
+                    return new Promise((resolve) =>
+                      setTimeout(() => {
+                        left = 15
+                        resolve({ done: false, value: Uint8Array.from(fragBurst) })
+                      }, wait),
+                    )
+                  },
+                  cancel() {},
+                }
+              },
+            },
+          })
+        },
+        onFallback: (r) => {
+          fallback7b = r
+        },
+      })
+      player7b.load()
+      await sleep(1300)
+      const d7b = player7b.diag()
+      const acts7b = d7b.log.filter((a) => a.e === 'slow-rate').length
+      ok('bursty delivery (parallel-stream shaped) is not misread as slow throughput', acts7b === 0 && burstStarts === 1, {
+        slowActs: acts7b,
+        starts: burstStarts,
+        rateKbps: d7b.video ? d7b.video.rateKbps : null,
+      })
+      ok('bursty healthy stream does not degrade', fallback7b === null, fallback7b)
+      player7b.destroy()
+    }
+
+    if (savedMS7 !== undefined) globalThis.MediaSource = savedMS7
+    else delete globalThis.MediaSource
+    if (savedURL7 !== undefined) globalThis.URL = savedURL7
+    else delete globalThis.URL
+  }
+  // ── 缓冲饿死看门狗:默认 1.5s 阈值 / 0.5s 轮询 → 2s 左右 starve-seek;数据还在进来则宽限到硬上限 ──
+  {
+    const savedMS8 = globalThis.MediaSource
+    const savedURL8 = globalThis.URL
+    function MS8() {
+      const ms = {
+        readyState: 'open',
+        duration: NaN,
+        listeners: {},
+        addEventListener(t, h) {
+          ;(ms.listeners[t] = ms.listeners[t] || []).push(h)
+        },
+        removeEventListener() {},
+        addSourceBuffer() {
+          const sb = {
+            updating: false,
+            // 播放头 10s 处只剩 0.5s 缓冲(<= 阈值):饿死条件成立
+            buffered: { length: 1, start: () => 0, end: () => 10.5 },
+            listeners: {},
+            addEventListener(t, h) {
+              ;(sb.listeners[t] = sb.listeners[t] || []).push(h)
+            },
+            removeEventListener() {},
+            appendBuffer() {
+              sb.updating = true
+              setTimeout(() => {
+                sb.updating = false
+                ;(sb.listeners.updateend || []).forEach((h) => h())
+              }, 0)
+            },
+            remove() {},
+            abort() {},
+          }
+          return sb
+        },
+        endOfStream() {},
+      }
+      setTimeout(() => (ms.listeners.sourceopen || []).forEach((h) => h()), 0)
+      return ms
+    }
+    globalThis.MediaSource = MS8
+    globalThis.URL = { createObjectURL: () => 'blob:starve', revokeObjectURL() {} }
+    const initV8 = join(box('ftyp', ascii('isom')), box('moov', box('trak', box('mdia', mdhd(16000)))))
+    const frag8 = join(moofWithDecode(16000 * 1), box('mdat', new Uint8Array(64).fill(3)))
+    const video8 = { currentTime: 10, paused: false, fastSeek() {}, play() {}, set src(u) {}, get src() { return '' } }
+    function mediaFetch(trickleMs) {
+      return (url, init) => {
+        const range = String((init && init.headers && init.headers.Range) || '')
+        if (range.indexOf('bytes=0-') === 0) {
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => String(initV8.length), has: () => true },
+            arrayBuffer: () => Promise.resolve(Uint8Array.from(initV8)),
+          })
+        }
+        let n = 0
+        return Promise.resolve({
+          ok: true,
+          status: 206,
+          headers: { get: () => '', has: () => true },
+          body: {
+            getReader() {
+              return {
+                read() {
+                  if (trickleMs === null) return new Promise(() => {}) // 挂住:不吐数据也不报错
+                  n += 1
+                  if (n > 5000) return Promise.resolve({ done: true })
+                  return new Promise((resolve) =>
+                    setTimeout(() => resolve({ done: false, value: Uint8Array.from(frag8) }), trickleMs),
+                  )
+                },
+                cancel() {},
+              }
+            },
+          },
+        })
+      }
+    }
+
+    // 8a: 默认阈值(tick 0.5s / starveMs 1.5s),连接挂住不吐数据
+    {
+      let fallback8a = null
+      const player8a = dash.create({
+        video: video8,
+        duration: 600,
+        horizon: 5,
+        evictBehind: 3,
+        tracks: { video: { media: '/m?kind=video', mimeType: 'video/mp4', codecs: 'avc1.640028' } },
+        fetchFn: mediaFetch(null),
+        onFallback: (r) => {
+          fallback8a = r
+        },
+      })
+      player8a.load()
+      await sleep(1200)
+      const early = player8a.diag().log.some((a) => a.e === 'starve-seek')
+      await sleep(1500)
+      const d8a = player8a.diag()
+      const late = d8a.log.some((a) => a.e === 'starve-seek')
+      ok('starvation watchdog does not fire before its threshold (defaults)', early === false, early)
+      ok(
+        'starvation watchdog fires starve-seek within ~2s with default tick 0.5s / threshold 1.5s',
+        late === true,
+        d8a.log.map((a) => a.e),
+      )
+      ok('starvation self-heal does not degrade to 720p', fallback8a === null, fallback8a)
+      player8a.destroy()
+    }
+
+    // 8b: 慢连接但还在持续进字节 → 不在 1.5s 阈值立刻掐断,宽限到 starveHardMs 再 starve-seek
+    {
+      const player8b = dash.create({
+        video: video8,
+        duration: 600,
+        horizon: 5,
+        evictBehind: 3,
+        tickMs: 20,
+        stallMs: 100000,
+        retryDelayMs: 20,
+        starveMs: 100,
+        starveHardMs: 700,
+        starveProgressMs: 250,
+        tracks: { video: { media: '/m?kind=video', mimeType: 'video/mp4', codecs: 'avc1.640028' } },
+        fetchFn: mediaFetch(30),
+      })
+      player8b.load()
+      await sleep(350)
+      const early = player8b.diag().log.some((a) => a.e === 'starve-seek')
+      await sleep(900)
+      const d8b = player8b.diag()
+      const late = d8b.log.some((a) => a.e === 'starve-seek')
+      ok('slow-but-progressing connection is not cut off at the early starvation threshold', early === false, early)
+      ok(
+        'starvation watchdog still fires at the hard limit when bytes keep trickling',
+        late === true,
+        d8b.log.map((a) => a.e),
+      )
+      player8b.destroy()
+    }
+
+    if (savedMS8 !== undefined) globalThis.MediaSource = savedMS8
+    else delete globalThis.MediaSource
+    if (savedURL8 !== undefined) globalThis.URL = savedURL8
+    else delete globalThis.URL
+  }
+  // ── seek 带余量落地：目标被两轨覆盖了但前方只有 0.5s 时先不落地；下一片 append 后余量够了再落地 ──
+  //    回归：原来一覆盖就 applyPendingSeek，目标恰在 5s 分片后半截时一落地就播、下一片还没到 → 卡一下。
+  {
+    const savedMS9 = globalThis.MediaSource
+    const savedURL9 = globalThis.URL
+    const state9 = { currentTime: 0, ranges: [] }
+    function MS9() {
+      const ms = {
+        readyState: 'open',
+        duration: NaN,
+        listeners: {},
+        addEventListener(t, h) {
+          ;(ms.listeners[t] = ms.listeners[t] || []).push(h)
+        },
+        removeEventListener() {},
+        addSourceBuffer() {
+          const sb = {
+            updating: false,
+            buffered: {
+              get length() {
+                return state9.ranges.length
+              },
+              start: (i) => state9.ranges[i][0],
+              end: (i) => state9.ranges[i][1],
+            },
+            listeners: {},
+            addEventListener(t, h) {
+              ;(sb.listeners[t] = sb.listeners[t] || []).push(h)
+            },
+            removeEventListener() {},
+            remove() {},
+            abort() {},
+            appendBuffer(bytes) {
+              sb.updating = true
+              // moof 开头 = 媒体分片（init 是 ftyp）。第一片只覆盖到目标后 0.5s，第二片才把前方补到 6s。
+              const type = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7])
+              if (type === 'moof') {
+                state9.ranges = state9.ranges.length === 0 ? [[48, 50.5]] : [[48, 56]]
+              }
+              setTimeout(() => {
+                sb.updating = false
+                ;(sb.listeners.updateend || []).forEach((h) => h())
+              }, 0)
+            },
+          }
+          return sb
+        },
+        endOfStream() {},
+      }
+      setTimeout(() => (ms.listeners.sourceopen || []).forEach((h) => h()), 0)
+      return ms
+    }
+    globalThis.MediaSource = MS9
+    globalThis.URL = { createObjectURL: () => 'blob:cushion', revokeObjectURL() {} }
+    const initV9 = join(box('ftyp', ascii('isom')), box('moov', box('trak', box('mdia', mdhd(16000)))))
+    const frag9 = join(moofWithDecode(16000 * 1), box('mdat', new Uint8Array(64).fill(4)))
+    let openStreams9 = 0
+    const player9 = dash.create({
+      video: {
+        get currentTime() {
+          return state9.currentTime
+        },
+        set currentTime(v) {
+          state9.currentTime = v
+        },
+        paused: true,
+        fastSeek() {},
+        play() {},
+        set src(u) {},
+        get src() {
+          return ''
+        },
+      },
+      duration: 100,
+      horizon: 30,
+      evictBehind: 3,
+      tickMs: 100000,
+      seekLandAheadSec: 2,
+      seekLandMaxWaitMs: 100000, // 本测只验证「余量够了才落地」，排除超时兜底
+      tracks: { video: { media: '/m?kind=video', mimeType: 'video/mp4', codecs: 'avc1.640028' } },
+      fetchFn: (url, init) => {
+        const range = String((init && init.headers && init.headers.Range) || '')
+        if (range.indexOf('bytes=0-') === 0) {
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => String(initV9.length), has: () => true },
+            arrayBuffer: () => Promise.resolve(Uint8Array.from(initV9)),
+          })
+        }
+        if (/^bytes=\d+-\d+$/.test(range)) {
+          // 有界请求 = 估算偏移的 probe：给一小段含 moof 的字节后正常结束
+          let p = 0
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => '', has: () => true },
+            body: {
+              getReader() {
+                return {
+                  read() {
+                    p += 1
+                    if (p <= 2) return Promise.resolve({ done: false, value: Uint8Array.from(frag9) })
+                    return Promise.resolve({ done: true })
+                  },
+                  cancel() {},
+                }
+              },
+            },
+          })
+        }
+        openStreams9 += 1
+        if (openStreams9 === 1) {
+          // 初始顺序流：挂住（不让它在 seek 前就 append）
+          return Promise.resolve({
+            ok: true,
+            status: 206,
+            headers: { get: () => '', has: () => true },
+            body: { getReader: () => ({ read: () => new Promise(() => {}), cancel() {} }) },
+          })
+        }
+        // seek 回填后的流：第一片马上给；第二片隔 80ms 给（模拟下一片还在路上）；之后挂住
+        let n = 0
+        return Promise.resolve({
+          ok: true,
+          status: 206,
+          headers: { get: () => '', has: () => true },
+          body: {
+            getReader() {
+              return {
+                read() {
+                  n += 1
+                  if (n === 1) return Promise.resolve({ done: false, value: Uint8Array.from(frag9) })
+                  if (n === 2) {
+                    return new Promise((resolve) => setTimeout(() => resolve({ done: false, value: Uint8Array.from(frag9) }), 80))
+                  }
+                  return new Promise(() => {})
+                },
+                cancel() {},
+              }
+            },
+          },
+        })
+      },
+    })
+    player9.load()
+    await sleep(80)
+    player9.seek(50)
+    await sleep(60)
+    const d9a = player9.diag()
+    ok(
+      'seek does not land when the target is covered but only 0.5s of buffer is ahead',
+      d9a.pendingSeek === 50 && state9.currentTime === 0 && state9.ranges.length === 1,
+      { pendingSeek: d9a.pendingSeek, currentTime: state9.currentTime, ranges: state9.ranges },
+    )
+    await sleep(250)
+    const d9b = player9.diag()
+    ok(
+      'seek lands once the next fragment arrives (>= seekLandAheadSec buffered ahead)',
+      d9b.pendingSeek === null && state9.currentTime === 50 && state9.ranges.length === 1 && state9.ranges[0][1] === 56,
+      { pendingSeek: d9b.pendingSeek, currentTime: state9.currentTime, ranges: state9.ranges },
+    )
+    player9.destroy()
+    if (savedMS9 !== undefined) globalThis.MediaSource = savedMS9
+    else delete globalThis.MediaSource
+    if (savedURL9 !== undefined) globalThis.URL = savedURL9
+    else delete globalThis.URL
+  }
 }
 
 function sleep(ms) {

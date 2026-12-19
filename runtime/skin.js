@@ -195,6 +195,9 @@
     // 单曲循环：两种模式都支持；轮播开启时轮播优先（放完切下一支）。
     loop: true,
     focusOff: false,
+    // 专注状态下的「冷启动」：上次退出时开着专注且勾了续播 → 启动时不加载视频（不解析、不建 MSE、不拉弹幕），
+    // 只把待恢复的信息记在这里；用户关闭专注（点恢复显示）时才 loadAndPlay。
+    focusColdPending: null,
     veil: num(d.veil, 0.3, 0, 0.92),
     veilLight: num(d.veillight, 0.3, 0, 0.92),
     surface: 0.5,
@@ -2022,10 +2025,11 @@
     var aAbs = at ? trackAbs(at.media, absBase) : ''
     var aRel = at ? at.media : ''
     var tracks = {
-      video: { media: vAbs, mediaProxy: vRel, mimeType: vt.mimeType || 'video/mp4', codecs: vt.codecs || '' },
+      // 把播放码率（bps）带给 dash 播放器：吞吐看门狗据此判断「当前连接拉流速度是否跟得上播放」。
+      video: { media: vAbs, mediaProxy: vRel, mimeType: vt.mimeType || 'video/mp4', codecs: vt.codecs || '', bandwidth: Number(vt.bandwidth) || 0 },
     }
     if (aAbs) {
-      tracks.audio = { media: aAbs, mediaProxy: aRel, mimeType: at.mimeType || 'audio/mp4', codecs: at.codecs || '' }
+      tracks.audio = { media: aAbs, mediaProxy: aRel, mimeType: at.mimeType || 'audio/mp4', codecs: at.codecs || '', bandwidth: Number(at.bandwidth) || 0 }
     }
     destroyDash()
     st.hdFallback = ''
@@ -2712,6 +2716,12 @@
           st.duration = num(data.duration, 0, 0, 1e9)
           st.trial = data.trial === true
           st.fullDuration = num(data.fullDuration, 0, 0, 1e9)
+          // 从账号观看进度续播：宿主从 ss/md 入口选回了账号上次看的那一集，并带回当时的秒数。
+          // （仅「季入口」会给 accountResume=true；点选集 / 输入 ep 链接不会，保留原有行为。）
+          if (data.accountResume === true) {
+            var accResumeSec = Number(data.resumeTime) || 0
+            st.pendingSeek = accResumeSec > 3 && (st.duration <= 0 || accResumeSec < st.duration - 5) ? accResumeSec : null
+          }
           st.srcRel = data.src
           st.srcAbs = ''
           st.srcFallback = false
@@ -3930,7 +3940,10 @@
 
   /** 组装要落盘的状态（含播放进度/是否在播，用于重启续播）。 */
   function stateBody() {
-    var time = 0
+    // 专注冷启动（还没加载视频，st.current === null）：续播信息暂存在 focusColdPending，
+    // 落盘时必须保留它们，否则会把上次的 epId / bvid / time 覆盖成空。
+    var cold = st.current === null && st.focusColdPending ? st.focusColdPending : null
+    var time = cold ? Number(cold.time) || 0 : 0
     if (video !== null) {
       try {
         if (isFinite(video.currentTime)) time = video.currentTime
@@ -3992,15 +4005,15 @@
       preferredQn: st.preferredQn || 0,
       // MSE 诊断（排障用：最近状态 + 回退原因）。
       hdDiag: st.hdDiag || null,
-      bvid: st.current && st.current.bvid ? st.current.bvid : '',
+      bvid: st.current && st.current.bvid ? st.current.bvid : cold ? cold.bvid : '',
       // 番剧没有 bvid：续播必须按 epId 记（另一套键，不破坏 BV 续播）。
-      pgc: st.current && st.current.pgc === true,
-      epId: st.current && st.current.epId ? st.current.epId : 0,
-      seasonId: st.current && st.current.seasonId ? st.current.seasonId : 0,
-      epLabel: st.current && st.current.epLabel ? st.current.epLabel : '',
+      pgc: st.current ? st.current.pgc === true : !!(cold && cold.pgc),
+      epId: st.current && st.current.epId ? st.current.epId : cold ? cold.epId || 0 : 0,
+      seasonId: st.current && st.current.seasonId ? st.current.seasonId : cold ? cold.seasonId || 0 : 0,
+      epLabel: st.current && st.current.epLabel ? st.current.epLabel : cold ? cold.epLabel || '' : '',
       trial: st.trial === true,
       fullDuration: st.fullDuration || 0,
-      title: st.current && st.current.title ? st.current.title : '',
+      title: st.current && st.current.title ? st.current.title : cold ? cold.title || '' : '',
       playing: st.playing === true,
       time: Math.round(time * 10) / 10,
       // 诊断：重启后若续播/拖动仍有问题，看这几个值就能判断是拿不到时长还是 seek 失败。
@@ -4140,7 +4153,9 @@
         else global.setTimeout(reloadQueueIfSourceMismatch, 250)
         // 启动续播：只要记过视频就恢复它（含「暂停时退出」的情况）——上次在播就自动播，
         // 上次是暂停的就加载回原位但保持暂停，避免重启后视频丢失、点播放变成从列表重选。
-        // 专注模式下不自动播、也不显示画面（loadAndPlay 会按 st.focusOff 处理）。
+        // 例外：上次开着专注（focusOff）退出 → 冷启动时**整个视频播放部分不加载**：
+        // 不请求 /play、不建 MSE 播放器、不拉弹幕。只记住待恢复的信息，
+        // 等用户关掉专注（点「恢复显示」）时才 loadAndPlay（见 toggleFocus）。
         if (st.resume && (s.bvid || s.epId)) {
           var resumeInput = s.epId && Number(s.epId) > 0 ? 'ep' + s.epId : s.bvid
           st.pendingSeek = num(s.time, 0, 0, 1e9)
@@ -4158,9 +4173,22 @@
               loadAndPlay(resumeInput, { autoPlay: wasPlaying })
             }, 60)
           }
-          resumeWhenAuthReady()
+          if (st.focusOff) {
+            st.focusColdPending = {
+              input: resumeInput,
+              time: num(s.time, 0, 0, 1e9),
+              bvid: s.bvid || '',
+              epId: Number(s.epId) || 0,
+              seasonId: Number(s.seasonId) || 0,
+              pgc: s.pgc === true,
+              epLabel: s.epLabel || '',
+              title: s.title || '',
+            }
+          } else {
+            resumeWhenAuthReady()
+          }
         }
-        if (st.focusOff) setStatus('专注模式保持中（上次退出时开启），点「恢复显示」回来看', '')
+        if (st.focusOff) setStatus('专注模式保持中（上次退出时开启）。视频播放部分未加载，点「恢复显示」后才开始加载。', '')
       },
       noop,
     )
@@ -5439,8 +5467,19 @@
       setStatus('已隐藏视频（专注），点“恢复显示”回来', '')
     } else {
       showLayer()
-      if (st.current !== null) tryPlay(!st.muted)
-      setStatus('已恢复显示', 'ok')
+      var cold = st.focusColdPending
+      st.focusColdPending = null
+      if (st.current !== null) {
+        tryPlay(!st.muted)
+        setStatus('已恢复显示', 'ok')
+      } else if (cold) {
+        // 专注冷启动后关闭专注：这时才开始解析/加载视频（回到上次保存的集与位置）
+        if (Number(cold.time) > 0) st.pendingSeek = Number(cold.time)
+        setStatus('正在恢复视频…', '')
+        loadAndPlay(cold.input, { autoPlay: true })
+      } else {
+        setStatus('已恢复显示', 'ok')
+      }
     }
     syncButtons()
     persist()
