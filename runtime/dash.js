@@ -308,63 +308,58 @@
    * 结束都落在 fragment 边界上；中途 seek 时丢弃未完成的 fragment 即可。
    */
   function makeBoxReader(onBox) {
-    var buf = new Uint8Array(0)
+    // 缓冲区按「容量」管理：buf[0..len) 有效、buf[i..len) 是尚未消费的数据。
+    // 旧实现每来一个 chunk 都 new Uint8Array(buf.length + c.length) 整段拷贝；而一个 mdat 要
+    // 收齐才交付 → 收一个大分片要拷贝 O(n²) 字节（4K HDR 的 4~8MB 分片会白搬上百 MB）。
+    // 现在改成几何扩容 + 消费后 copyWithin 压缩：拷贝量 O(n) 摊还。
+    // 注意：onBox 拿到的 boxBytes 是内部缓冲的视图，回调必须在返回前把需要保留的字节拷走
+    //（attachBoxer 正是这么做的，并且只拷一次）。
+    var buf = new Uint8Array(64 * 1024)
     var i = 0
-    var skip = 0
+    var len = 0
     var MAX_BOX = 512 * 1024 * 1024
     var total = 0 // 已完整解析并交给 onBox 的累计字节数（自上次 reset 起）
 
-    function trim() {
+    function compact() {
       if (i <= 0) return
-      buf = buf.subarray(i)
+      if (i < len) buf.copyWithin(0, i, len)
+      len -= i
       i = 0
     }
+
+    function ensureRoom(need) {
+      if (buf.length - len >= need) return
+      compact()
+      if (buf.length - len >= need) return
+      var cap = buf.length > 0 ? buf.length : 64 * 1024
+      while (cap - len < need) cap = Math.min(MAX_BOX + 64 * 1024, cap * 2)
+      var next = new Uint8Array(cap)
+      next.set(buf.subarray(0, len), 0)
+      buf = next
+    }
+
     function feed(chunk) {
       var c = u8(chunk)
       if (c.length === 0) return
-      trim()
-      var next = new Uint8Array(buf.length + c.length)
-      next.set(buf, 0)
-      next.set(c, buf.length)
-      buf = next
+      ensureRoom(c.length)
+      buf.set(c, len)
+      len += c.length
       process()
     }
+
     function process() {
       for (;;) {
-        if (skip > 0) {
-          var avail = buf.length - i
-          if (avail <= 0) {
-            trim()
-            return
-          }
-          var take = skip < avail ? skip : avail
-          i += take
-          skip -= take
-          if (skip > 0) {
-            trim()
-            return
-          }
-          trim()
-          continue
-        }
-        if (buf.length - i < 8) {
-          trim()
-          return
-        }
+        if (len - i < 8) break
         var size = ((buf[i] << 24) >>> 0) + ((buf[i + 1] << 16) >>> 0) + ((buf[i + 2] << 8) >>> 0) + buf[i + 3]
         var type = String.fromCharCode(buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7])
         if (!isBoxType(type)) {
           i += 1
           total += 1 // resync 逐字节滑过也要计入 total:续传偏移必须推进到下一个 box 头
-          trim()
           continue
         }
         var header = 8
         if (size === 1) {
-          if (buf.length - i < 16) {
-            trim()
-            return
-          }
+          if (len - i < 16) break
           header = 16
           size = be64(buf, i + 8)
         } else if (size === 0) {
@@ -373,13 +368,9 @@
         if (size < header || size > MAX_BOX) {
           i += 8
           total += 8 // 非法头跳过同样计入 total(续传偏移一致性)
-          trim()
           continue
         }
-        if (buf.length - i < size) {
-          trim() // 等完整 box
-          return
-        }
+        if (len - i < size) break // 还没收齐：先攒着，等后续 chunk
         var boxBytes = buf.subarray(i, i + size)
         try {
           onBox(type, boxBytes)
@@ -388,15 +379,21 @@
         }
         i += size
         total += size
-        trim()
+      }
+      compact()
+      // 大分片消费完后把超大容量缩回去，别长期占着几十 MB 的 backing store
+      if (buf.length > 1024 * 1024 && len < 64 * 1024) {
+        var shr = new Uint8Array(64 * 1024)
+        if (len > 0) shr.set(buf.subarray(0, len), 0)
+        buf = shr
       }
     }
     return {
       feed: feed,
       reset: function () {
-        buf = new Uint8Array(0)
+        buf = new Uint8Array(64 * 1024)
         i = 0
-        skip = 0
+        len = 0
         total = 0
       },
       /** 自本次流起点（reset 那一刻）起，已完整解析的累计字节数。续传用：该偏移一定
@@ -1490,25 +1487,22 @@
 
     /** 把一条轨的 box 流组装成 fragment（moof + mdat），整段 append。 */
     function attachBoxer(ts) {
-      var frag = null
-      function flushIfAny() {
-        if (!frag || !frag.mdat) return
-        var total = frag.moof.length + frag.mdat.length
-        var out = new Uint8Array(total)
-        out.set(frag.moof, 0)
-        out.set(frag.mdat, frag.moof.length)
-        frag = null
-        enqueueAppend(ts, out)
-      }
+      var moofCopy = null
       ts.boxer = makeBoxReader(function (type, boxBytes) {
         if (type === 'moof') {
-          frag = { moof: Uint8Array.from(boxBytes), mdat: null }
+          moofCopy = Uint8Array.from(boxBytes)
           return
         }
         if (type === 'mdat') {
-          if (!frag) return // 没有对应 moof 的孤立 mdat：丢弃
-          frag.mdat = Uint8Array.from(boxBytes)
-          flushIfAny()
+          if (!moofCopy) return // 没有对应 moof 的孤立 mdat：丢弃
+          // boxBytes 是 boxer 内部缓冲的视图：直接在这里拼出最终要 append 的连续 fragment，
+          // mdat 只拷这一次。旧实现先 Uint8Array.from(mdat) 再 new Uint8Array(total) 拼一遍，
+          // 等于每个分片把最大的那段数据多搬一次。
+          var out = new Uint8Array(moofCopy.length + boxBytes.length)
+          out.set(moofCopy, 0)
+          out.set(boxBytes, moofCopy.length)
+          moofCopy = null
+          enqueueAppend(ts, out)
           return
         }
         // sidx / styp / emsg / prft / free 等：不需要 append（MSE 只需要 init + 媒体分片）

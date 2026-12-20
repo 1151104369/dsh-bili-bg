@@ -2229,13 +2229,16 @@ body:not([data-ds-dark-theme]) .dsbili-settings-section-head {
   top: 0;
   display: block;
   white-space: nowrap;
-  font-weight: 400;
-  font-family: 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif;
+  /* 对齐 B 站官方播放器（实测 .bili-danmaku-x-dm 的 inline 变量）：
+     fontWeight=bold、SimHei 系字体、四向 1px 实黑 text-shadow（官方没有 -webkit-text-stroke）。
+     之前是 400 字重 + 0.55 透明度的细阴影，看起来就像没有描边。 */
+  font-weight: 700;
+  font-family: SimHei, 'Microsoft JhengHei', Arial, Helvetica, sans-serif;
   text-shadow:
-    1px 0 1px rgba(0, 0, 0, 0.55),
-    -1px 0 1px rgba(0, 0, 0, 0.55),
-    0 1px 1px rgba(0, 0, 0, 0.55),
-    0 -1px 1px rgba(0, 0, 0, 0.55);
+    1px 0 1px #000,
+    0 1px 1px #000,
+    0 -1px 1px #000,
+    -1px 0 1px #000;
   will-change: transform;
   transform: translate3d(0, 0, 0);
   backface-visibility: hidden;

@@ -141,6 +141,41 @@ ok('isBiliCdnHost only trusts bilivideo.com', isBiliCdnHost('upos-sz-mirrorhwb.b
   ok('multiple upstream connections were used concurrently', stats.maxActive >= 2, { maxActive: stats.maxActive, requests: stats.requests.length })
   ok('chunk requests are bounded ranges', stats.requests.length > 1 && stats.requests.every(([a, b]) => b - a + 1 <= 64 * K), stats.requests.slice(0, 4))
   ok('last chunk is clamped to EOF', stats.requests.some(([, b]) => b === file.length - 1), stats.requests.slice(-1))
+  await new Promise((r) => setTimeout(r, 40))
+  // 回归：循环里曾无条件 startChunk(i + concurrency)，收尾会多发 concurrency 个起点大于终点的非法 Range
+  ok(
+    'no out-of-bounds chunk request after the last chunk',
+    stats.requests.length === Math.ceil(file.length / (64 * K)) && stats.requests.every(([a, b]) => a <= b && b < file.length),
+    { requests: stats.requests.length, want: Math.ceil(file.length / (64 * K)), tail: stats.requests.slice(-4) },
+  )
+  await close(server)
+}
+
+// ── 2b) 长流不能累积背压监听器（曾触发 MaxListenersExceededWarning）──
+{
+  const warnings = []
+  const onWarn = (w) => warnings.push(String((w && w.name) || w))
+  process.on('warning', onWarn)
+  const file = makeFile(14 * 32 * K + 123)
+  const { server, stats, port } = await startCdn(file, { delayMs: 1, piece: 16 * K })
+  const res = await openParallelRange([`http://127.0.0.1:${port}/v.m4s`], 'bytes=0-', {
+    chunkSize: 32 * K,
+    concurrency: 3,
+    trustedHost: () => true,
+  })
+  const got = await readAll(res.stream)
+  await new Promise((r) => setTimeout(r, 40))
+  process.removeListener('warning', onWarn)
+  ok(
+    'long stream does not accumulate backpressure listeners',
+    got.equals(file) && !warnings.includes('MaxListenersExceededWarning') && warnings.length === 0,
+    { warnings, chunks: Math.ceil(file.length / (32 * K)) },
+  )
+  ok(
+    'long stream sends exactly one bounded request per chunk',
+    stats.requests.length === Math.ceil(file.length / (32 * K)) && stats.requests.every(([a, b]) => a <= b && b < file.length),
+    { requests: stats.requests.length, chunks: Math.ceil(file.length / (32 * K)) },
+  )
   await close(server)
 }
 

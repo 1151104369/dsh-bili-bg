@@ -23,7 +23,7 @@ const { parsePoll, saveAuth } = await import('../lib/auth.js')
 const { pickDashTracks, findFfmpeg, expandDir, createDownloader } = await import('../lib/download.js')
 const { listDirs, rootsForPlatform } = await import('../lib/browse.js')
 const { extractTarEntry } = await import('../lib/ffmpeg.js')
-const { parseDanmakuXml, parseDanmakuSeg } = await import('../lib/danmaku.js')
+const { parseDanmakuXml, parseDanmakuSeg, isDanmakuXml, isDanmakuSegReply } = await import('../lib/danmaku.js')
 
 const routes = new Map()
 const handlers = {}
@@ -285,6 +285,22 @@ ok('download unknown id returns 404', dlUnknown.ok === false && typeof dlUnknown
       { n: dmList.length, first: dmList[0].t, last: dmList[dmList.length - 1].t },
     )
   }
+  // 空弹幕池：合法的 <i>…</i> 文档但一个 <d> 都没有 = 这个视频没有弹幕（不是“接口返回的不是预期 XML”）
+  {
+    const emptyDoc = '<?xml version="1.0" encoding="UTF-8"?><i><chatserver>chat.bilibili.com</chatserver><chatid>0</chatid><mission>0</mission><maxlimit>1000</maxlimit><state>0</state><real_name>0</real_name><source>e-r</source></i>'
+    ok('empty danmaku doc is recognized as valid XML', isDanmakuXml(emptyDoc) === true && parseDanmakuXml(emptyDoc, 1000).length === 0)
+    ok('non-danmaku payload is rejected', isDanmakuXml('<html><body>风控拦截</body></html>') === false && isDanmakuXml('') === false && isDanmakuXml('{"code":-412}') === false)
+    ok('document with <d> is recognized', isDanmakuXml('<i><d p="1,1,25,16777215">hi</d></i>') === true)
+    // seg.so 的“0 条弹幕”回复（真实样本：BV1S7UJzGEsF，193 字节，只有 field 4/5 元信息，没有 field 1 elems）
+    const metaOnly = Buffer.concat([Buffer.from([0x22, 0x04, 0x00, 0xc0, 0xfc, 0x15]), Buffer.from([0x2a, 0x02, 0x08, 0x01])])
+    ok('seg reply with zero elems is valid protobuf (= no danmaku)', isDanmakuSegReply(metaOnly) === true && parseDanmakuSeg(metaOnly).length === 0)
+    ok(
+      'seg reply validator rejects HTML/JSON/empty',
+      isDanmakuSegReply(Buffer.from('<html>bad</html>')) === false &&
+        isDanmakuSegReply(Buffer.from('{"code":-412}')) === false &&
+        isDanmakuSegReply(Buffer.from('')) === false,
+    )
+  }
   // seg.so（官方网页同款分段 protobuf）解析
   {
     const varint = (n) => {
@@ -316,6 +332,7 @@ ok('download unknown id returns 404', dlUnknown.ok === false && typeof dlUnknown
       text,
     ])
     const reply = Buffer.concat([tag(1, 2), varint(elem.length), elem])
+    ok('seg reply with elems passes validator', isDanmakuSegReply(reply) === true)
     const segList = parseDanmakuSeg(reply)
     ok(
       'seg.so protobuf parses danmaku elems',

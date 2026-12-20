@@ -312,8 +312,12 @@
   var dmLastFrame = 0
   // 弹幕文字预渲染缓存（text+size+color → 离屏小位图）：每帧只 drawImage，不再逐条 strokeText/fillText
   var dmSprites = new Map()
-  // DOM 弹幕层（对齐官方做法）：每条弹幕一个 span，只用 transform 动画（WAAPI），
+  // DOM 路径只需要宽度：复用一个测量 canvas，并按「字号|文本」缓存宽度，不再为每条新文本真的光栅化一张位图
+  var dmMeasureCtx = null
+  var dmMeasureCache = new Map()
+  // DOM 弹幕层：每条弹幕一个 span，只用 transform 动画（WAAPI），
   // 动画由合成器线程按显示刷新推进，不依赖 JS 每帧重算位置。canvas 仅作无 WAAPI 时的兜底。
+  // 弹幕位置 = 媒体时钟 τ 的纯函数：x_i(τ) = dmW − v·(τ − startT_i)，v 全屏唯一（dmGeo.v）。
   var dmLayer = null
   var dmDomMode = false
   var dmDomPaused = false
@@ -321,6 +325,9 @@
   var dmResync = false
   var dmW = 0
   var dmH = 0
+  // 当前生效的几何：{ w: 弹幕区宽, h: 高, v: 全局滚动速度(px/媒体秒) }；变化时整层按 τ 重排
+  var dmGeo = null
+  var dmGeoSig = ''
   // 弹幕平滑时钟：video.currentTime 在部分内核/硬件解码下是台阶式更新的（每帧跳几十~几百毫秒），
   // 直接拿它算弹幕 x 就会「一顿一顿、每步跨得大」。这里用 rAF 的真实耗时推进一个本地时钟，
   // 再轻轻向 currentTime 靠拢；只有大跳（seek/卡顿恢复）才直接重新对齐。
@@ -716,6 +723,12 @@
       onVideoError('播放源出错（' + video.error.code + '）')
     })
     video.addEventListener('ended', onEnded)
+    // 弹幕 rAF 只在播放活跃时跑：这些事件负责把暂停/缓冲后的循环重新叫醒（dmWake 已在跑时 no-op）
+    ;['play', 'playing', 'seeked', 'canplay', 'loadeddata'].forEach(function (type) {
+      video.addEventListener(type, dmWake)
+    })
+    // 视频倍速变了：整层弹幕动画的 playbackRate 立即统一成新倍速（不再每帧逐条比较）
+    video.addEventListener('ratechange', dmApplyDomRate)
     video.addEventListener('seeked', function () {
       updateProgressUi()
     })
@@ -1173,6 +1186,8 @@
     return ranges
   }
 
+  /** 上次画出的缓冲布局签名：区间/时长没变就不重建 span（timeupdate 和 800ms 看门狗都会调这里）。 */
+  var bufferedSig = ''
   /** 把缓冲区间画进进度条底下的缓冲层（一段一个 span，空洞就是空隙）。 */
   function renderBuffered() {
     if (progressBuffered === null) return
@@ -1183,15 +1198,30 @@
       /* ignore */
     }
     if (dur <= 0 && st.duration > 0) dur = st.duration
-    progressBuffered.textContent = ''
-    if (dur <= 0) {
-      progressBuffered.setAttribute('data-has', '0')
+    if (!(dur > 0)) {
+      if (bufferedSig !== 'z') {
+        bufferedSig = 'z'
+        progressBuffered.textContent = ''
+        progressBuffered.setAttribute('data-has', '0')
+      }
       return
     }
     var rs = playableBufferedRanges()
+    // 签名按 0.1% 粒度取整：CSV 式拼接，避免每 250ms 把同一份底纹删了重建
+    var parts = [String(Math.round(dur * 10))]
+    for (var si = 0; si < rs.length; si += 1) {
+      var s0 = (rs[si][0] / dur) * 100
+      var e0 = Math.min(100, (rs[si][1] / dur) * 100)
+      if (e0 <= s0) continue
+      parts.push(Math.round(s0 * 10) / 10 + ':' + Math.round(e0 * 10) / 10)
+    }
+    var sig = parts.join('|')
+    if (sig === bufferedSig) return
+    bufferedSig = sig
+    progressBuffered.textContent = ''
     for (var i = 0; i < rs.length; i += 1) {
-      var s = (rs[i][0] / dur) * 100
-      var e = Math.min(100, (rs[i][1] / dur) * 100)
+      var s = Math.round((rs[i][0] / dur) * 1000) / 10
+      var e = Math.round(Math.min(100, (rs[i][1] / dur) * 100) * 10) / 10
       if (e <= s) continue
       var span = doc.createElement('span')
       span.style.left = s + '%'
@@ -3120,8 +3150,9 @@
   var lastDropped = -1
   function checkPlaybackEnd() {
     // 缓冲进度层低频刷新：暂停时后台也会继续下载缓冲，不伴随 timeupdate。
-    // 搭这条 800ms 看门狗的顺风车（它本来就常驻），不再另开常驻定时器。
-    renderBuffered()
+    // 只在面板打开时刷新（面板关闭时这条底纹看不见）；打开面板时 openPanel 会主动 updateProgressUi()。
+    // renderBuffered 内部还有签名比对，区间没变时不会重建 span。
+    if (panel !== null && panel.getAttribute('data-open') === '1') renderBuffered()
     // MSE 直播遥测：每 5s 把播放器内部 diag 写进状态文件（appends/字节/停滞计数），
     // 卡死/不播放时不用猜——直接看是哪条轨、哪个环节没动。
     if (dashPlayer !== null && Date.now() - lastLiveDiag > 5000) {
@@ -3160,6 +3191,17 @@
             rvfcApi: !!(video && typeof video.requestVideoFrameCallback === 'function'),
             rvfcTotal: dmRvfcTotal,
             stepMs: dmStepMs,
+            // 排障：弹幕池总数 / 下一个待生成下标 / 平滑时钟相对 currentTime 的偏差。
+            // 若 active=0 但 index<total，说明索引卡住；index≈total 且 lagMs 很大，说明时钟跑偏。
+            total: dmList ? dmList.length : 0,
+            index: dmIndex,
+            lagMs: (function () {
+              try {
+                return Math.round((dmNow() - video.currentTime) * 1000)
+              } catch (e) {
+                return null
+              }
+            })(),
           },
           diag: dashPlayer.diag(),
           frames: {
@@ -3169,7 +3211,9 @@
           },
           at: Date.now(),
         }
-        postState(stateBody(), false)
+        // 遥测走 persist()（500ms 去抖）：和 timeupdate 的每 5s 进度落盘合并成一次 POST，
+        // 不再各自立刻 postState → 播放中状态文件写入次数约减半（之前 5s 内最多两次同步写盘）。
+        persist()
       } catch (e) {
         /* ignore */
       }
@@ -5390,6 +5434,8 @@
     launch.setAttribute('data-active', '1')
     // 恢复上次拖到的位置（窗口尺寸可能变了，这里再夹一次）。
     if (st.panelPos) applyPanelPos(st.panelPos)
+    // 看门狗只在面板打开时刷缓冲层；刚打开时这里补一次当前进度/缓冲条
+    updateProgressUi()
     // 首次打开面板时队列还是空的（例如刚重启），自动拉一次，免得用户看到空列表。
     if (!st.queue.length && !st.busy) loadQueue()
   }
@@ -5881,7 +5927,7 @@
         var lh = layer ? layer.clientHeight : 0
         rect = { left: 0, top: 0, width: lw || global.innerWidth || 0, height: lh || global.innerHeight || 0 }
       }
-      if (dmCanvas.style) {
+      if (!dmDomMode && dmCanvas.style) {
         dmCanvas.style.left = Math.round(rect.left) + 'px'
         dmCanvas.style.top = Math.round(rect.top) + 'px'
         dmCanvas.style.width = Math.round(rect.width) + 'px'
@@ -5899,8 +5945,11 @@
       var h = Math.max(1, Math.round(rect.height))
       dmW = w
       dmH = h
-      if (dmCanvas.width !== w) dmCanvas.width = w
-      if (dmCanvas.height !== h) dmCanvas.height = h
+      // DOM 模式用不到 canvas；不要给 display:none 的它分配 W×H 的后备存储（1080p≈8MB、4K≈33MB）
+      if (!dmDomMode) {
+        if (dmCanvas.width !== w) dmCanvas.width = w
+        if (dmCanvas.height !== h) dmCanvas.height = h
+      }
     } catch (e) {
       /* ignore */
     }
@@ -5915,6 +5964,16 @@
     var base = Math.round((Number(h) || 0) * (25 / 1080))
     base = Math.max(12, Math.min(30, base))
     return Math.max(10, Math.min(72, Math.round(base * (num(st.dmSize, 100, 50, 200) / 100))))
+  }
+
+  /**
+   * 单条弹幕的字号：官方 size 字段以 25 为基准（18 小字、36/37 大字、80/100/127 特效大字）。
+   * 之前不管 size 一律用基准字号，官方那些大号彩色弹幕（「专业」「众神归位」…）在咱这就全变成普通大小了。
+   */
+  function dmFontFor(h, rawSize) {
+    var base = dmFontPx(h)
+    var raw = Number(rawSize) > 0 ? Number(rawSize) : 25
+    return Math.max(10, Math.min(200, Math.round(base * (raw / 25))))
   }
 
   function applyDmOpacity() {
@@ -5968,6 +6027,8 @@
     fetchJson(ROUTES.dm + '?cid=' + encodeURIComponent(String(cid)) + '&dur=' + Math.round(dmDur), { cache: 'no-store' }).then(
       function (data) {
         if (!st.dm || dmCanvas === null) return
+        // 响应回来时可能已经切到别的视频/别的 P：旧响应丢弃，别把上一个 cid 的弹幕/提示贴过来
+        if (st.current && String(st.current.cid || '') !== String(cid)) return
         if (!data || data.ok !== true) {
           var msg = (data && data.error) || '弹幕获取失败，已隐藏'
           setStatus(msg, 'error')
@@ -5985,7 +6046,19 @@
         dmIndex = 0
         dmActive = []
         dmLastTime = 0
-        if (dmList.length && dmRaf === null) startDmLoop()
+        if (!dmList.length) {
+          // 合法但确实没有弹幕（宿主返回 ok:true + 空 list）：这不是错误，别弹“XML 异常”
+          setStatus('这个视频没有弹幕', '')
+          if (dmCtx !== null && dmCanvas !== null) {
+            try {
+              dmCtx.clearRect(0, 0, dmCanvas.width, dmCanvas.height)
+            } catch (e) {
+              /* ignore */
+            }
+          }
+          return
+        }
+        if (dmRaf === null) startDmLoop()
       },
       noop,
     )
@@ -6019,6 +6092,8 @@
     dmDomSyncAt = 0
     dmActive = []
     dmList = null
+    dmGeo = null
+    dmGeoSig = ''
     if (dmCtx !== null && dmCanvas !== null) {
       try {
         dmCtx.clearRect(0, 0, dmCanvas.width, dmCanvas.height)
@@ -6127,15 +6202,25 @@
     } catch (e) {
       rate = 1
     }
-    // 首选：由视频帧回调驱动的时钟（精确到每一帧呈现的 mediaTime，再按真实耗时插值）
-    if (dmRvfcHas) return dmRvfcT + ((p - dmRvfcP) / 1000) * rate
-    // 兜底：没有 rVFC 时用 currentTime + rAF 耗时平滑推进
+    // video.currentTime 是权威的播放位置（用来校验平滑时钟，不让它离谱）
     var vt = 0
     try {
       vt = video !== null && isFinite(video.currentTime) ? Number(video.currentTime) : 0
     } catch (e) {
       vt = 0
     }
+    // 首选：由视频帧回调驱动的时钟（精确到每一帧呈现的 mediaTime，再按真实耗时插值）
+    if (dmRvfcHas) {
+      var rv = dmRvfcT + ((p - dmRvfcP) / 1000) * rate
+      // 防呆：rVFC 锚点可能过期/失真（窗口被挂起后恢复、presentationTime 异常、暂停期间只来了一帧
+      // seek 画面又隔很久才继续播…）。外推值若和权威的 currentTime 相差超过 2 秒，绝不能拿它决定
+      // “现在该出哪些弹幕”——那会把 dmIndex 整段跳过、弹幕长时间消失。丢掉这个锚，按 currentTime
+      // 重新对齐并走兜底时钟；下一帧 rVFC 回调会给出新锚。
+      if (Math.abs(rv - vt) <= 2) return rv
+      dmRvfcHas = false
+      dmClockReady = false
+    }
+    // 兜底：没有 rVFC（或锚已失效）时用 currentTime + rAF 耗时平滑推进
     if (!dmClockReady || rate !== dmClockRate) {
       dmSyncClock(p)
       return vt
@@ -6155,6 +6240,136 @@
       dmClockAt = p
     }
     return dmClockT + ((p - dmClockAt) / 1000) * dmClockRate
+  }
+
+  // ── 媒体时钟 → 位置：唯一的时间基准 ──────────────────────────────
+  // τ = dmNow() 是所有弹幕共享的媒体时间；滚动弹幕的位置只由全局几何决定：
+  //   x_i(τ) = dmW − v·(τ − startT_i)，v = dmSpeedNow()（同一时刻全屏只有一个速度）
+  // 每条弹幕只带自己的数据时间 startT（= 弹幕时间戳）与宽度 w，不保存速度。
+  // 速度档 / 尺寸变化时统一换算所有在屏弹幕的 startT（保持当前 x），不存在“新旧两种速度”。
+
+  /**
+   * 当前全局滚动速度（像素 / 媒体秒）。
+   * 「适中」(factor=1) 的基准从「9 秒走一个画面宽」调到「10 秒」：实测 B 站官方播放器
+   * 默认 dmSetting.speedplus=1 的动画时长随窗口在 ~8.4s（803 宽）~11.3s（1354 宽）之间，
+   * 含起步时在屏外的一段；我们的计时只算可见段（W+w），10s 更接近官方观感。
+   */
+  function dmSpeedNow() {
+    var W = dmW || (dmCanvas !== null ? dmCanvas.width : 0)
+    var factor = num(st.dmSpeed, 100, 40, 250) / 100
+    return Math.max(40, (W / 10) * factor)
+  }
+
+  /** 几何参数（W/H/字号/显示区域/速度档）变化检测：变了就按当前 τ 统一重排。 */
+  function dmCheckGeom(now) {
+    var W = dmW || (dmCanvas !== null ? dmCanvas.width : 0)
+    var H = dmH || (dmCanvas !== null ? dmCanvas.height : 0)
+    // 弹幕区暂时不可见（宽/高为 0）时保持上一份几何：等恢复尺寸后再一次性按 τ 重排
+    if (!(W > 0) || !(H > 0)) return
+    var sig =
+      W +
+      '|' +
+      H +
+      '|' +
+      Math.round(num(st.dmSize, 100, 50, 200)) +
+      '|' +
+      Math.round(num(st.dmArea, 100, 25, 100)) +
+      '|' +
+      Math.round(num(st.dmSpeed, 100, 40, 250))
+    if (sig === dmGeoSig) return
+    var prev = dmGeo
+    dmGeo = { w: W, h: H, v: dmSpeedNow() }
+    dmGeoSig = sig
+    if (prev && dmActive.length) dmRelayout(now, prev)
+  }
+
+  /**
+   * 把在屏弹幕原地换算到新几何：先按旧几何求当前 x，再解出新的 startT 使 x 不变。
+   * DOM 动画随之按新时长/新字号重建（同一帧整层一起换），不是逐条调速。
+   */
+  function dmRelayout(now, prev) {
+    var W = dmW
+    var H = dmH
+    if (!(W > 0) || !(H > 0) || !(prev.w > 0) || !(prev.v > 0)) return
+    var v = dmGeo.v
+    // 轨道高度/行距按「基准字号」（size=25 的普通弹幕）算；每条弹幕的实际字号按 d.rawSize 单独算
+    var baseFont = dmFontPx(H)
+    var bandH = Math.max(baseFont + 10, H * (num(st.dmArea, 100, 25, 100) / 100))
+    var laneCount = Math.max(1, Math.floor((bandH - 20) / (baseFont + 8)))
+    var topN = 0
+    var botN = 0
+    var n = 0
+    for (var i = 0; i < dmActive.length; i += 1) {
+      var d = dmActive[i]
+      if (d.adv === true) {
+        // 高级弹幕：绝对像素坐标 + 原始字号，不随容器缩放；动画继续跑，原样保留
+        dmActive[n] = d
+        n += 1
+        continue
+      }
+      if (d.fixed === true) {
+        var isTop = d.fixedTop === true
+        var count = isTop ? topN : botN
+        var fSize = dmFontFor(H, d.rawSize)
+        var line = fSize + 6
+        var topY = isTop ? 6 + fSize / 2 + count * line : bandH - 6 - fSize / 2 - count * line
+        if ((isTop && topY > bandH * 0.5) || (!isTop && topY < bandH * 0.5)) {
+          dmDomDetach(d)
+          continue
+        }
+        d.size = fSize
+        d.y = topY
+        if (dmDomMode) {
+          d.sprite = null
+          d.w = dmTextWidth(d.text, fSize)
+        } else {
+          var fsp = dmSpriteFor(d.text, fSize, d.color)
+          d.sprite = fsp
+          d.w = fsp ? fsp.w : d.text.length * fSize * 0.62
+        }
+        if (isTop) topN += 1
+        else botN += 1
+        if (dmDomMode) dmDomAttachFixed(d, W)
+        dmActive[n] = d
+        n += 1
+        continue
+      }
+      var x = prev.w - prev.v * (now - (d.startT || 0))
+      if (x + (d.w || 0) < 0) {
+        // 按旧几何已经走完的，不留在新几何里
+        dmDomDetach(d)
+        continue
+      }
+      var rSize = dmFontFor(H, d.rawSize)
+      if (d.size !== rSize) {
+        d.size = rSize
+        if (dmDomMode) {
+          d.sprite = null
+          d.w = dmTextWidth(d.text, rSize)
+        } else {
+          var sp = dmSpriteFor(d.text, rSize, d.color)
+          d.sprite = sp
+          d.w = sp ? sp.w : d.text.length * rSize * 0.62
+        }
+      }
+      d.lane = Math.min(d.lane || 0, laneCount - 1)
+      d.y = 8 + d.lane * (baseFont + 8) + baseFont / 2
+      if (x >= prev.w) {
+        // 还在预排程（旧几何下 x ≥ 旧 W，停在屏外首帧）：startT 保持数据时间 t 不变，
+        // 只按新速度重算时长/延迟。不能把它当成「已经走了 (x−W) 像素」而改写 startT。
+      } else if (x >= W) {
+        // 已经出发、但被变窄后的画面推到了新右边界之外：直接移出在屏集合，避免等会儿又从右边重新进来
+        dmDomDetach(d)
+        continue
+      } else {
+        // 已进画面且仍在新画面宽度内：解出保持当前 x 不变的新 startT
+        d.startT = now - (W - x) / v
+      }
+      if (dmDomMode) dmDomRollApply(d, now)
+      dmActive[n] = d
+      n += 1
+    }
+    dmActive.length = n
   }
 
   function startDmLoop() {
@@ -6194,8 +6409,11 @@
         dmDomResume()
         // 每帧都画（和官方一样 60fps）：文字已经预渲染成位图，每帧只是几十上百次 drawImage，
         // 足够便宜。之前限到 30fps 反而明显没有官方顺滑。
-        tickDanmaku()
-        renderDanmaku()
+        // 每帧只取一次时钟、只检查一次几何：tick 与 render 共用同一个 now
+        var frameNow = dmNow()
+        dmCheckGeom(frameNow)
+        tickDanmaku(frameNow)
+        renderDanmaku(frameNow)
         // 记录每帧弹幕时钟的推进量（ms）：平滑时应≈帧间隔；跳变会体现在均值里（写进 hdDiag.dm.stepMs）
         var ft = dmLastTime
         if (dmStepPrev >= 0) {
@@ -6219,13 +6437,21 @@
         dmFpsFrames = 0
         dmFpsAt = fp
       }
-      dmRaf = global.requestAnimationFrame(loop)
+      // 暂停 / 缓冲 / 还没出画面时不再每帧空转：只跑这一帧把弹幕定住，然后等
+      // play / playing / seeked / canplay 事件（见 ensureLayer）把循环重新叫醒。
+      // 之前是无条件再 requestAnimationFrame → 挂机暂停也一直以 60fps 跑空循环。
+      if (dmPlaybackActive()) dmRaf = global.requestAnimationFrame(loop)
     }
     dmRaf = global.requestAnimationFrame(loop)
   }
 
-  function tickDanmaku() {
-    var now = dmNow()
+  /** 事件驱动的“叫醒”：暂停/缓冲结束后重新拉起弹幕 rAF 循环（已在跑则 no-op）。 */
+  function dmWake() {
+    if (st.dm === true && dmList !== null && dmList.length && dmRaf === null && dmAlive()) startDmLoop()
+  }
+
+  /** now：本帧的媒体时钟（rAF 循环里取一次，dmCheckGeom 也已在循环里先做过）。 */
+  function tickDanmaku(now) {
     // 发生了 seek：立刻按新位置重排（DOM 动画按时间轴推进，不重排会错位）
     if (dmResync) {
       dmResync = false
@@ -6247,7 +6473,7 @@
     dmIndex = i
     var budget = 0
     while (i < dmList.length && dmList[i].t <= now + 0.4 && budget < 8) {
-      spawnDm(dmList[i])
+      spawnDm(dmList[i], now)
       i += 1
       budget += 1
     }
@@ -6262,15 +6488,48 @@
       while (dmIndex < dmList.length && dmList[dmIndex].t <= now + 0.15) dmIndex += 1
       return
     }
+    // now + 0.15 只是「提前把节点/动画排好程」的预备量，不是提前出发：
+    // DOM 动画在 delay 内停在屏外首帧，画布路径在 τ < startT 时 x > W 也在屏外，
+    // 两者都严格在 τ = t 时才开始进画面（所以不会再有“先跑 140ms 再降速纠偏”）。
     while (dmIndex < dmList.length && dmList[dmIndex].t <= now + 0.15) {
       var d = dmList[dmIndex]
       dmIndex += 1
       // seek/恢复播放的错位由 rewindDanmaku 统一处理；这里不要再按「过期」丢掉，
       // 否则掉帧一次就吞掉一批，画面上会出现一段一段的「弹幕墙 + 空白」。
-      spawnDm(d)
+      spawnDm(d, now)
       n += 1
       if (n >= 30) break // 一帧别爆发太多
     }
+  }
+
+  /** DOM 路径的文本宽度：复用同一个测量 ctx + 宽度缓存，不创建/不光栅化位图。 */
+  function dmTextWidth(text, size) {
+    var key = size + '|' + text
+    var hit = dmMeasureCache.get(key)
+    if (hit !== undefined) return hit
+    if (dmMeasureCtx === null) {
+      try {
+        var mc = doc.createElement('canvas')
+        dmMeasureCtx = mc && mc.getContext ? mc.getContext('2d') : null
+      } catch (e) {
+        dmMeasureCtx = null
+      }
+    }
+    var w = 0
+    if (dmMeasureCtx) {
+      try {
+        // 与 CSS 的 .dsbili-dm / 官方一致：bold + SimHei 系，量出来的宽度才和实际渲染相符
+        dmMeasureCtx.font = 'bold ' + size + 'px SimHei, "Microsoft JhengHei", Arial, Helvetica, sans-serif'
+        w = dmMeasureCtx.measureText(text).width
+      } catch (e2) {
+        w = 0
+      }
+    }
+    if (!(w > 0)) w = text.length * size * 0.62
+    w = Math.round(w * 100) / 100
+    if (dmMeasureCache.size >= 6000) dmMeasureCache.clear()
+    dmMeasureCache.set(key, w)
+    return w
   }
 
   /**
@@ -6291,8 +6550,8 @@
       g = null
     }
     if (!oc || !g) return null
-    var family = '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif'
-    var font = 'normal ' + size + 'px ' + family
+    var family = 'SimHei, "Microsoft JhengHei", Arial, Helvetica, sans-serif'
+    var font = 'bold ' + size + 'px ' + family
     g.font = font
     var tw = 0
     try {
@@ -6309,8 +6568,9 @@
     g.font = font
     g.textBaseline = 'middle'
     g.lineJoin = 'round'
-    g.lineWidth = Math.max(1, Math.round(size / 14))
-    g.strokeStyle = 'rgba(0,0,0,0.55)'
+    // 对齐官方观感：实黑描边（四向 1px 阴影的 canvas 近似），不再用半透明细边
+    g.lineWidth = Math.max(1, Math.round(size / 10))
+    g.strokeStyle = '#000'
     g.fillStyle = color
     var cy = ch / 2
     try {
@@ -6325,9 +6585,10 @@
     return sprite
   }
 
-  // ── DOM 弹幕渲染（WAAPI）：对齐官方做法 ──
-  // 每条弹幕一个 <span>，只对 transform 做线性动画 → 动画交给合成器线程按显示刷新推进，
-  // 不依赖主线程每个 rAF 重算位置/整幅重绘；主线程只负责出场、清场和偶尔的漂移校正。
+  // ── DOM 弹幕渲染（WAAPI）：合成器只负责执行位置函数，不做时间裁判 ──
+  // 每条滚动弹幕 = 一个 span + 一段线性 transform 动画：delay 内停在屏外首帧（x = W），
+  // 到 startT 才出发；duration = (W + w)/v 媒体毫秒；playbackRate 恒等于视频倍速（整层同一个值）。
+  // 没有任何逐条纠偏环路；会动动画日程的只有：整层重排（几何变化）、暂停/恢复、>0.8s 大偏差兜底。
   function dmDomRate() {
     try {
       if (video !== null && isFinite(video.playbackRate) && video.playbackRate > 0) return Number(video.playbackRate)
@@ -6337,73 +6598,103 @@
     return 1
   }
 
-  function dmDomAttach(item, nowT) {
-    if (!dmDomMode || dmLayer === null) return
-    var W = dmW || (dmCanvas !== null ? dmCanvas.width : 0)
-    if (!(W > 0)) return
+  function dmDomSetTextStyle(span, d) {
+    if (!span || !span.style) return
+    span.style.fontSize = d.size + 'px'
+    span.style.lineHeight = d.size + 'px'
+    span.style.height = d.size + 'px'
+    span.style.top = Math.round((d.y - d.size / 2) * 10) / 10 + 'px'
+  }
+
+  function dmDomMakeSpan(item) {
+    if (dmLayer === null) return null
     var span = null
     try {
       span = doc.createElement('span')
     } catch (e) {
       span = null
     }
-    if (!span) return
+    if (!span) return null
     span.className = item.fixed === true ? 'dsbili-dm dsbili-dm-fixed' : 'dsbili-dm'
     span.textContent = item.text
     if (span.style) {
       span.style.color = item.color
-      span.style.fontSize = item.size + 'px'
-      span.style.lineHeight = item.size + 'px'
-      span.style.height = item.size + 'px'
-      span.style.top = Math.round((item.y - item.size / 2) * 10) / 10 + 'px'
       span.style.willChange = 'transform'
     }
+    dmDomSetTextStyle(span, item)
     item.node = span
-    if (item.fixed === true) {
-      // 顶部/底部固定弹幕：水平居中，不移动（4 秒后由 render 清掉）
-      try {
-        span.style.transform = 'translate3d(' + (W - (item.w || 0)) / 2 + 'px, 0px, 0px)'
-      } catch (e1) {
-        /* ignore */
-      }
-      try {
-        dmLayer.appendChild(span)
-      } catch (e2) {
-        /* ignore */
-      }
-      item.anim = null
-      return
-    }
-    item.duration = Math.max(1, ((W + (item.w || 0)) / item.speed) * 1000)
-    // 先挂进 DOM 再建动画：保证样式解析/首帧就位
     try {
       dmLayer.appendChild(span)
-    } catch (e4) {
+    } catch (e2) {
       /* ignore */
     }
+    return span
+  }
+
+  /** 顶部/底部固定弹幕：水平居中，不移动（4 秒后由 render 清掉）。 */
+  function dmDomAttachFixed(item, W) {
+    if (!dmDomMode || dmLayer === null) return
+    if (item.node || item.anim) dmDomDetach(item)
+    var span = dmDomMakeSpan(item)
+    if (!span) return
+    try {
+      span.style.transform = 'translate3d(' + Math.round((W - (item.w || 0)) / 2) + 'px, 0px, 0px)'
+    } catch (e1) {
+      /* ignore */
+    }
+    item.anim = null
+  }
+
+  /**
+   * 给一条滚动弹幕排程（或整层重排时重新排程）。动画本地时间（毫秒，媒体时基）：
+   *   [0, delay)            停在首帧 x = W（屏外，看不见）
+   *   [delay, delay+dur]    线性走到 x = −w
+   *   之后                   停在末帧，等 render 按 x(τ) 清理
+   * delay/duration 都是媒体毫秒 → 动画天然按视频倍速播放，playbackRate 只需跟倍速。
+   * 晚到（主线程卡顿后）的弹幕把 currentTime 直接设到 (τ − startT)，一次落到 x(τ)。
+   */
+  function dmDomRollApply(d, now) {
+    if (!dmDomMode || !d.node) return
+    if (d.anim) {
+      try {
+        d.anim.cancel()
+      } catch (e0) {
+        /* ignore */
+      }
+      d.anim = null
+    }
+    var W = dmW
+    var v = dmGeo && dmGeo.v > 0 ? dmGeo.v : dmSpeedNow()
+    var durMs = Math.max(1, ((W + (d.w || 0)) / v) * 1000)
+    var delayMs = (d.startT - now) * 1000
+    var late = delayMs < 0
+    if (late) delayMs = 0
+    dmDomSetTextStyle(d.node, d)
     var anim = null
     try {
-      anim = span.animate(
+      anim = d.node.animate(
         [
           { transform: 'translate3d(' + W + 'px, 0px, 0px)' },
-          { transform: 'translate3d(' + -item.w + 'px, 0px, 0px)' },
+          { transform: 'translate3d(' + -(d.w || 0) + 'px, 0px, 0px)' },
         ],
-        { duration: item.duration, easing: 'linear', fill: 'forwards' },
+        { duration: durMs, delay: delayMs, easing: 'linear', fill: 'both' },
       )
     } catch (e3) {
       anim = null
     }
-    item.anim = anim
-    if (anim) {
-      try {
-        if (anim.finished && typeof anim.finished.catch === 'function') anim.finished.catch(noop)
-        anim.playbackRate = dmDomRate()
-        // 对齐到它「应该已经走了多久」：晚出场/掉帧后直接落在正确进度上
-        var elapsedMs = Math.max(0, (nowT - (item.spawnT || 0)) * 1000)
-        anim.currentTime = Math.min(item.duration, elapsedMs)
-      } catch (e5) {
-        /* ignore */
-      }
+    d.anim = anim
+    d.duration = durMs
+    d.delay = delayMs
+    d.localEnd = delayMs + durMs
+    // 本地时间 0 对应的媒体时刻：准点/预排 = now；晚到 = startT（本地时间从那时起算）
+    d.animT0 = late ? d.startT : now
+    if (!anim) return
+    try {
+      if (anim.finished && typeof anim.finished.catch === 'function') anim.finished.catch(noop)
+      anim.playbackRate = dmDomRate()
+      if (late) anim.currentTime = Math.min(d.localEnd, Math.max(0, (now - d.animT0) * 1000))
+    } catch (e5) {
+      /* ignore */
     }
   }
 
@@ -6458,13 +6749,18 @@
     if (!dmDomMode || !dmDomPaused) return
     dmDomPaused = false
     var vt = dmNow()
+    var rate = dmDomRate()
     for (var i = 0; i < dmActive.length; i += 1) {
       var d = dmActive[i]
       var a = d.anim
       if (!a) continue
       try {
-        a.playbackRate = dmDomRate()
-        a.currentTime = Math.max(0, Math.min(d.duration || 1e9, (vt - (d.spawnT || 0)) * 1000))
+        a.playbackRate = rate
+        // 本地时间（含 delay）应与媒体时间同步：expect = (τ − animT0)，夹在 [0, delay+duration]
+        var expect = (vt - (d.animT0 || 0)) * 1000
+        if (expect < 0) expect = 0
+        if (expect > (d.localEnd || 0)) expect = d.localEnd || 0
+        a.currentTime = expect
         a.play()
       } catch (e) {
         /* ignore */
@@ -6472,14 +6768,30 @@
     }
   }
 
+  /** 视频倍速变化（ratechange）：整层滚动弹幕的 playbackRate 立即统一成新倍速。 */
+  function dmApplyDomRate() {
+    if (!dmDomMode) return
+    var rate = dmDomRate()
+    for (var i = 0; i < dmActive.length; i += 1) {
+      var a = dmActive[i].anim
+      if (!a) continue
+      try {
+        if (Math.abs((a.playbackRate || 1) - rate) > 0.0005) a.playbackRate = rate
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
+
   /**
-   * 偶尔校正动画进度与媒体时钟的漂移：
-   * 平时只微调 playbackRate（±6%）把偏差慢慢拉回来，绝不直接改 currentTime ——
-   * 直接跳 currentTime 就是用户看到的「偶尔回退一下」。只有 seek/恢复这类 >0.8s 的大偏差才直接定位。
+   * 漂移兜底（整层统一口径，不是逐条反馈）：
+   * 所有滚动动画的 playbackRate 恒等于视频倍速（平时由 ratechange 事件对齐，这里 400ms 兜底一次）；
+   * 只有某条动画与媒体时钟偏差超过 0.8s（卡顿/掉帧/标签页节流后）才把它一次定位回 x(τ) 对应的进度。
+   * 之前每帧都遍历全部 active 只为了比较 playbackRate；现在 400ms 才扫一次，且正常时什么都不改。
    */
-  function dmDomSync(vt, force) {
+  function dmDomSync(now, force) {
     var nowP = dmPerfNow()
-    if (!force && nowP - dmDomSyncAt < 400) return
+    if (force !== true && nowP - dmDomSyncAt < 400) return
     dmDomSyncAt = nowP
     var rate = dmDomRate()
     for (var i = 0; i < dmActive.length; i += 1) {
@@ -6487,45 +6799,63 @@
       var a = d.anim
       if (!a) continue
       try {
-        var expect = Math.max(0, Math.min(d.duration || 1e9, (vt - (d.spawnT || 0)) * 1000))
+        if (Math.abs((a.playbackRate || 1) - rate) > 0.0005) a.playbackRate = rate
+        var expect = (now - (d.animT0 || 0)) * 1000
+        if (expect < 0) expect = 0
+        if (expect > (d.localEnd || 0)) expect = d.localEnd || 0
         var got = typeof a.currentTime === 'number' ? a.currentTime : expect
-        var diff = got - expect // >0：动画走在媒体时间前面（偏左）
-        if (force || Math.abs(diff) > 800) {
+        if (Math.abs(got - expect) > 800) {
           a.currentTime = expect
           a.playbackRate = rate
-          continue
         }
-        var want = rate
-        if (diff > 12) want = rate * 0.94
-        else if (diff < -12) want = rate * 1.06
-        if (Math.abs((a.playbackRate || 1) - want) > 0.0005) a.playbackRate = want
       } catch (e) {
         /* ignore */
       }
     }
   }
 
-  /** DOM 模式的每帧维护：只做「过期清理」，位置由合成器动画自己推。 */
-  function dmRenderDom() {
+  /** DOM 模式的每帧维护：位置由合成器动画按排程推；这里只做「过期清理」与时钟漂移兜底。 */
+  function dmRenderDom(now) {
     var w = dmW || (dmCanvas !== null ? dmCanvas.width : 0)
     if (!(w > 0)) return
-    var vt = dmNow()
+    var v = dmGeo && dmGeo.v > 0 ? dmGeo.v : dmSpeedNow()
     dmLastFrame = Date.now()
-    dmDomSync(vt, false)
+    dmDomSync(now, false)
     var n = 0
     for (var i = 0; i < dmActive.length; i += 1) {
       var d = dmActive[i]
+      if (d.adv === true) {
+        // 高级弹幕：按自己的持续时长过期（绝对坐标，不参与 x(τ) 清理）
+        if (now - (d.startT || 0) > (d.durSec || 0)) {
+          dmDomDetach(d)
+          continue
+        }
+        dmActive[n] = d
+        n += 1
+        continue
+      }
       if (d.fixed === true) {
-        if (vt - (d.spawnT || 0) > 4) {
+        // 固定弹幕只在 τ ∈ [t, t+4) 可见（提前生成的先隐藏，到点显示）
+        if (now < (d.startT || 0)) {
+          if (d.node && d.node.style) d.node.style.visibility = 'hidden'
+          dmActive[n] = d
+          n += 1
+          continue
+        }
+        if (now - (d.startT || 0) > 4) {
           dmDomDetach(d)
           continue
         }
-      } else {
-        var x = w - (vt - (d.spawnT || 0)) * d.speed
-        if (x + (d.w || 0) < 0) {
-          dmDomDetach(d)
-          continue
-        }
+        if (d.node && d.node.style) d.node.style.visibility = ''
+        dmActive[n] = d
+        n += 1
+        continue
+      }
+      // 与画布路径同一个位置函数：x_t(τ) = W − v·(τ − startT)
+      var x = w - v * (now - (d.startT || 0))
+      if (x + (d.w || 0) < 0) {
+        dmDomDetach(d)
+        continue
       }
       dmActive[n] = d
       n += 1
@@ -6533,24 +6863,169 @@
     dmActive.length = n
   }
 
-  function spawnDm(d) {
+  /**
+   * 解析官方高级弹幕（mode=7）的 text：一个 JSON 数组
+   *   [startX, startY, "1-1", 持续秒数, 文本, rotateZ, rotateY, endX, endY, 移动毫秒, ?, ?, 字体, ?, 可选路径]
+   * 例：["47","49","1-1",4.5,"《  专   业  》",0,0,"939","55","1400","200",1,"SimHei",1]
+   * 有第 15 项时是由 M/L 绝对坐标点组成的运动路径（例如 "M305,198L305,199L..."）。
+   * 不是合法的高级弹幕就返回 null（调用方直接丢弃，绝不能把 JSON 当普通文字滚出来）。
+   */
+  function dmParseAdv(text) {
+    if (typeof text !== 'string' || text.charAt(0) !== '[') return null
+    var a = null
+    try {
+      a = JSON.parse(text)
+    } catch (e) {
+      return null
+    }
+    if (!Array.isArray(a) || a.length < 14) return null
+    var dur = Number(a[3])
+    var body = String(a[4] == null ? '' : a[4])
+    if (!(dur > 0) || !body) return null
+    var sx = Number(a[0]) || 0
+    var sy = Number(a[1]) || 0
+    var ex = Number(a[7]) || 0
+    var ey = Number(a[8]) || 0
+    var moveMs = Math.max(0, Number(a[9]) || 0)
+    if (moveMs > dur * 1000) moveMs = dur * 1000
+    var rot = Number(a[5]) || 0
+    var fam = String(a[12] || 'SimHei').replace(/[;{}<>]/g, '').slice(0, 120) || 'SimHei'
+    var pts = null
+    if (typeof a[14] === 'string' && a[14].length > 4) {
+      var re = /[ML]\s*(-?[\d.]+)[ ,]+(-?[\d.]+)/g
+      var mm
+      pts = []
+      while ((mm = re.exec(a[14])) !== null) {
+        pts.push([Number(mm[1]), Number(mm[2])])
+        if (pts.length > 600) break
+      }
+      if (pts.length < 2) pts = null
+    }
+    if (!pts) pts = [[sx, sy], [ex, ey]]
+    return { text: body, dur: dur, moveMs: moveMs, rot: rot, fam: fam, pts: pts }
+  }
+
+  /** DOM 模式的高级弹幕：绝对像素定位 + 线性移动/停顿/旋转（对齐官方 bpx-player-adv-dm-wrap 的观感）。 */
+  function dmDomSpawnAdv(item, now) {
+    if (!dmDomMode || dmLayer === null) return
+    var span = null
+    try {
+      span = doc.createElement('span')
+    } catch (e) {
+      span = null
+    }
+    if (!span) return
+    span.className = 'dsbili-dm dsbili-dm-adv'
+    span.textContent = item.text
+    if (span.style) {
+      span.style.color = item.color
+      span.style.fontSize = item.size + 'px'
+      span.style.lineHeight = '1'
+      span.style.fontFamily = item.fam
+      span.style.whiteSpace = 'pre'
+      span.style.transformOrigin = '0 0'
+    }
+    item.node = span
+    try {
+      dmLayer.appendChild(span)
+    } catch (e2) {
+      return
+    }
+    var rot = item.rot ? ' rotate(' + item.rot + 'deg)' : ''
+    var pts = item.pts
+    var total = (item.durSec || 0) * 1000
+    var frames = []
+    if (item.moveMs > 0 && pts.length > 1) {
+      var moveFrac = Math.min(1, item.moveMs / total)
+      for (var i = 0; i < pts.length; i += 1) {
+        frames.push({
+          transform: 'translate3d(' + pts[i][0] + 'px,' + pts[i][1] + 'px,0px)' + rot,
+          offset: (i / (pts.length - 1)) * moveFrac,
+        })
+      }
+      if (moveFrac < 1) {
+        frames.push({ transform: 'translate3d(' + pts[pts.length - 1][0] + 'px,' + pts[pts.length - 1][1] + 'px,0px)' + rot, offset: 1 })
+      }
+    } else {
+      var still = 'translate3d(' + pts[0][0] + 'px,' + pts[0][1] + 'px,0px)' + rot
+      frames.push({ transform: still, offset: 0 })
+      frames.push({ transform: still, offset: 1 })
+    }
+    var anim = null
+    try {
+      anim = span.animate(frames, { duration: total, easing: 'linear', fill: 'both' })
+    } catch (e3) {
+      anim = null
+    }
+    item.anim = anim
+    item.animT0 = item.startT
+    item.localEnd = total
+    if (!anim) return
+    try {
+      if (anim.finished && typeof anim.finished.catch === 'function') anim.finished.catch(noop)
+      anim.playbackRate = dmDomRate()
+      var elapsed = (now - item.startT) * 1000
+      if (elapsed > 0) anim.currentTime = Math.min(total, elapsed)
+    } catch (e5) {
+      /* ignore */
+    }
+  }
+
+  function spawnDm(d, now) {
     if (dmCanvas === null) return
-    var w = dmCanvas.width
-    var h = dmCanvas.height
-    if (w <= 0 || h <= 0) return
+    var w = dmW || dmCanvas.width
+    var h = dmH || dmCanvas.height
+    if (!(w > 0) || !(h > 0)) return
+    var v = dmGeo && dmGeo.v > 0 ? dmGeo.v : dmSpeedNow()
+    var mode = Number(d.mode) || 1
+    var startT = Number(d.t) || 0
+    var color = dmColorOf(d.color)
+    // 7=高级弹幕（自带位置/动画 JSON）；8=代码弹幕、9=BAS弹幕（需要完整脚本运行时，不画）
+    if (mode === 7) {
+      // 高级弹幕用绝对像素坐标（相对播放器左上角）、字号=size 原始 px。
+      // 只在 DOM 模式渲染；canvas 兜底直接跳过（宁可少画，也不把 JSON 当普通弹幕滚出来）。
+      if (!dmDomMode) return
+      var adv = dmParseAdv(String(d.text == null ? '' : d.text))
+      if (!adv) return
+      var advItem = {
+        adv: true,
+        fixed: false,
+        text: adv.text,
+        color: color,
+        size: Math.max(10, Math.min(300, Number(d.size) || 25)),
+        startT: startT,
+        durSec: adv.dur,
+        moveMs: adv.moveMs,
+        rot: adv.rot,
+        fam: adv.fam,
+        pts: adv.pts,
+      }
+      dmActive.push(advItem)
+      dmDomSpawnAdv(advItem, now)
+      return
+    }
+    if (mode === 8 || mode === 9) return
     var text = String(d.text || '').trim()
     if (!text) return
-    var color = dmColorOf(d.color)
-    var fontSize = dmFontPx(h)
-    // 预先渲染成小位图（带描边 / 颜色一起烘进去），渲染时只贴图
-    var sprite = dmSpriteFor(text, fontSize, color)
-    var textW = sprite ? sprite.w : text.length * fontSize * 0.62
+    // 基准字号决定行高/轨道；实际字号按这条弹幕自己的 size 缩放（官方 size 以 25 为基准）
+    var baseFont = dmFontPx(h)
+    var fontSize = dmFontFor(h, d.size)
+    var rawSize = Number(d.size) > 0 ? Number(d.size) : 25
+    // DOM 路径的文字由 <span> 自己渲染，只需要宽度（measureText + 宽度缓存）；
+    // 只有 canvas 兜底才需要预先烘出位图 sprite。
+    var sprite = null
+    var textW = 0
+    if (dmDomMode) {
+      textW = dmTextWidth(text, fontSize)
+    } else {
+      sprite = dmSpriteFor(text, fontSize, color)
+      textW = sprite ? sprite.w : text.length * fontSize * 0.62
+    }
     // 显示区域：只在上方 dmArea% 的画面里排弹幕（B站「显示区域」同义）。
-    var bandH = Math.max(fontSize + 10, h * (num(st.dmArea, 100, 25, 100) / 100))
-    // 顶栏(5)/底栏(6)：固定位置停留一小段；普通滚动(1/4)从右往左匀速。
-    if (d.mode === 5 || d.mode === 6) {
-      // 顶/底弹幕按「当前条数」往下/上错行，别全部叠在同一行
-      var isTop = d.mode === 5
+    var bandH = Math.max(baseFont + 10, h * (num(st.dmArea, 100, 25, 100) / 100))
+    // 官方 mode：4=底部固定、5=顶部固定；1/2/3=普通滚动。之前把 4 当滚动、把 6 当底部固定，是反的。
+    if (mode === 4 || mode === 5) {
+      var isTop = mode === 5
       var stacked = 0
       for (var fi = 0; fi < dmActive.length; fi += 1) {
         if (dmActive[fi].fixed === true && dmActive[fi].fixedTop === isTop) stacked += 1
@@ -6567,29 +7042,26 @@
         text: text,
         color: color,
         size: fontSize,
+        rawSize: rawSize,
         sprite: sprite,
-        // 固定弹幕按视频时间计 4 秒（暂停时定住，恢复后接着计时）
-        spawnT: Number(d.t) || 0,
+        // 固定弹幕按媒体时间计 4 秒（暂停时定住，恢复后接着计时）
+        startT: startT,
       }
       dmActive.push(fixedItem)
-      if (dmDomMode) dmDomAttach(fixedItem, dmNow())
+      if (dmDomMode) dmDomAttachFixed(fixedItem, w)
       return
     }
-    var laneCount = Math.max(1, Math.floor((bandH - 20) / (fontSize + 8)))
-    var vtNow = dmNow()
-    // 选一条「上一条已经完全进入画面、右侧留出空隙」的 lane；全占满就丢弃。
-    // 之前是纯 round-robin：同一时刻一堆弹幕全从右边缘同一 x 出发，
-    // 叠成竖墙一样的两列（左一列右一列、中间空的），这也是「看着不自然」的来源。
+    // 1/2/3 普通滚动；6（逆向弹幕）这里也按普通滚动处理（方向与官方相反，出现极少）
+    var laneCount = Math.max(1, Math.floor((bandH - 20) / (baseFont + 8)))
     var lane = -1
-    // 随机起点：固定顺序会让弹幕总往同几条轨道挤，出现规则的「斜向条纹」
     var laneStart = Math.floor(Math.random() * laneCount)
     for (var li = 0; li < laneCount; li += 1) {
       var cand = (laneStart + li) % laneCount
       var laneBusy = false
       for (var ai = 0; ai < dmActive.length; ai += 1) {
         var ad = dmActive[ai]
-        if (ad.fixed === true || ad.lane !== cand) continue
-        var adX = w - (vtNow - (ad.spawnT || 0)) * ad.speed
+        if (ad.fixed !== false || ad.adv === true || ad.lane !== cand) continue
+        var adX = w - v * (now - (ad.startT || 0))
         if (adX + (ad.w || 0) + 4 > w) {
           laneBusy = true
           break
@@ -6601,31 +7073,31 @@
       }
     }
     if (lane < 0) return
-    var speedFactor = num(st.dmSpeed, 100, 40, 250) / 100
+    // 滚动弹幕不保存自己的速度：位置只来自全局 v 与自己的数据时间 startT（= 弹幕时间戳）。
+    // 几何变化（速度档/窗口/字号）时 dmRelayout 会统一改写 startT 保持当前 x。
     var rollItem = {
-      x: w,
+      fixed: false,
       lane: lane,
-      y: 8 + lane * (fontSize + 8) + fontSize / 2,
-      // 速度保持一致（官方也是这样）。之前加了 ±10% 抖动，同一轨里快的会追上慢的，
-      // 整屏弹幕会拉成一条条斜线、中间空一片——就是「斜着空出来」的来源。
-      // 横穿约 9s（官方大约 8~10s）：太快的画同一时刻屏上条数会明显变少
-      speed: Math.max(40, (w / 9) * speedFactor),
-      // 该弹幕「应当从右边出场」的视频时间：位置由它和当前播放时间直接算，
-      // 掉帧时补到正确位置（不会成批堆在右边缘再斜着扫过去）。
-      spawnT: Number(d.t) || 0,
+      y: 8 + lane * (baseFont + 8) + baseFont / 2,
+      startT: startT,
       w: textW,
       text: text,
       color: color,
       size: fontSize,
+      rawSize: rawSize,
       sprite: sprite,
     }
     dmActive.push(rollItem)
-    if (dmDomMode) dmDomAttach(rollItem, vtNow)
+    if (dmDomMode) {
+      dmDomMakeSpan(rollItem)
+      dmDomRollApply(rollItem, now)
+    }
   }
 
-  function renderDanmaku() {
+  /** now：本帧的媒体时钟（与 tickDanmaku 共用同一个值，避免一帧取两次时钟）。 */
+  function renderDanmaku(now) {
     if (dmDomMode && dmLayer !== null) {
-      dmRenderDom()
+      dmRenderDom(now)
       return
     }
     if (dmCtx === null || dmCanvas === null) return
@@ -6633,8 +7105,8 @@
     var h = dmCanvas.height
     var ctx = dmCtx
     ctx.clearRect(0, 0, w, h)
-    // 平滑媒体时钟（rAF 推进 + 向 currentTime 收敛）：逐帧匀速前进，不再跟着台阶式 currentTime 跳步
-    var vt = dmNow()
+    // 当前生效的全局速度（速度档变化后 dmCheckGeom 已让 dmGeo 更新为新值）
+    var v = dmGeo && dmGeo.v > 0 ? dmGeo.v : dmSpeedNow()
     dmLastFrame = Date.now()
     // 原地压缩数组（避免每帧 new Array 产生 GC 尖峰）
     var n = 0
@@ -6642,13 +7114,19 @@
       var d = dmActive[i]
       var x
       if (d.fixed === true) {
-        // 固定弹幕停留 4 秒（按视频时间算）
-        if (vt - (d.spawnT || 0) > 4) continue
+        // 提前排程的固定弹幕：还没到点不画（保留到点再显示）
+        if (now < (d.startT || 0)) {
+          dmActive[n] = d
+          n += 1
+          continue
+        }
+        // 固定弹幕停留 4 秒（按媒体时间算）
+        if (now - (d.startT || 0) > 4) continue
         // 顶部/底部固定弹幕：官方是水平居中的
         x = (w - (d.w || 0)) / 2
       } else {
-        // 位置直接由「当前视频时间 − 应出场时间」算出：匀速、和视频帧对齐，不靠逐帧累加
-        x = w - (vt - (d.spawnT || 0)) * d.speed
+        // 与 DOM 同一个位置函数：x(τ) = W − v·(τ − startT)，v 全屏唯一
+        x = w - v * (now - (d.startT || 0))
         if (x + (d.w || 0) < 0) continue
       }
       var sp = d.sprite
@@ -6933,13 +7411,46 @@
     renderAccount()
 
     // ── 标题栏拖动：把设置面板拖到任意位置（关闭按钮除外），位置会记住 ──
+    // 和缩放手柄同一套性能口径：pointermove 只记坐标，rAF 合并到每帧最多一次布局读取+写入；
+    // 拖动期间打上 data-resizing（CSS 会临时关掉 14px 毛玻璃/阴影，并 contain:paint）。
+    // 之前每个 pointermove 都读 offsetWidth/offsetHeight（强制布局）+ 立刻写 left/top，列表长时会掉帧。
     var panelDrag = null
+    var panelDragRaf = 0
+    function flushPanelDrag() {
+      if (panelDragRaf) {
+        try {
+          if (typeof global.cancelAnimationFrame === 'function') global.cancelAnimationFrame(panelDragRaf)
+          else global.clearTimeout(panelDragRaf)
+        } catch (e0) {
+          /* ignore */
+        }
+        panelDragRaf = 0
+      }
+      if (panelDrag === null || panelDrag.moved !== true) return
+      var w = panel.offsetWidth || 300
+      var h = panel.offsetHeight || 320
+      var maxLeft = Math.max(0, (global.innerWidth || 0) - w)
+      var maxTop = Math.max(0, (global.innerHeight || 0) - Math.min(h, 120))
+      var minTop = Math.min(36, maxTop)
+      var dx = panelDrag.lx - panelDrag.sx
+      var dy = panelDrag.ly - panelDrag.sy
+      var left = Math.max(0, Math.min(maxLeft, panelDrag.ox + dx))
+      var top = Math.max(minTop, Math.min(maxTop, panelDrag.oy + dy))
+      panel.style.left = Math.round(left) + 'px'
+      panel.style.top = Math.round(top) + 'px'
+      panel.style.right = 'auto'
+    }
+    function schedulePanelDrag() {
+      if (panelDragRaf) return
+      if (typeof global.requestAnimationFrame === 'function') panelDragRaf = global.requestAnimationFrame(flushPanelDrag)
+      else panelDragRaf = global.setTimeout(flushPanelDrag, 16)
+    }
     head.addEventListener('pointerdown', function (ev) {
       if (ev && typeof ev.button === 'number' && ev.button !== 0) return
       var target = ev && ev.target
       if (target && typeof target.closest === 'function' && target.closest('.dsbili-close, .dsbili-account-login, .dsbili-account-logout, .dsbili-account-avatar')) return
       var rect = typeof panel.getBoundingClientRect === 'function' ? panel.getBoundingClientRect() : { left: 0, top: 0 }
-      panelDrag = { sx: ev ? ev.clientX : 0, sy: ev ? ev.clientY : 0, ox: rect.left, oy: rect.top, moved: false }
+      panelDrag = { sx: ev ? ev.clientX : 0, sy: ev ? ev.clientY : 0, lx: ev ? ev.clientX : 0, ly: ev ? ev.clientY : 0, ox: rect.left, oy: rect.top, moved: false }
       try {
         if (head.setPointerCapture) head.setPointerCapture(ev.pointerId)
       } catch (e) {
@@ -6949,23 +7460,24 @@
     })
     head.addEventListener('pointermove', function (ev) {
       if (panelDrag === null || !ev) return
-      var dx = ev.clientX - panelDrag.sx
-      var dy = ev.clientY - panelDrag.sy
-      if (!panelDrag.moved && (Math.abs(dx) > 2 || Math.abs(dy) > 2)) panelDrag.moved = true
+      panelDrag.lx = ev.clientX
+      panelDrag.ly = ev.clientY
+      if (!panelDrag.moved && (Math.abs(ev.clientX - panelDrag.sx) > 2 || Math.abs(ev.clientY - panelDrag.sy) > 2)) {
+        panelDrag.moved = true
+        // 拖动期间临时关掉毛玻璃/阴影（和缩放手柄一致）
+        if (panel) panel.setAttribute('data-resizing', '1')
+      }
       if (!panelDrag.moved) return
-      var w = panel.offsetWidth || 300
-      var h = panel.offsetHeight || 320
-      var maxLeft = Math.max(0, (global.innerWidth || 0) - w)
-      var maxTop = Math.max(0, (global.innerHeight || 0) - Math.min(h, 120))
-      var minTop = Math.min(36, maxTop)
-      var left = Math.max(0, Math.min(maxLeft, panelDrag.ox + dx))
-      var top = Math.max(minTop, Math.min(maxTop, panelDrag.oy + dy))
-      panel.style.left = Math.round(left) + 'px'
-      panel.style.top = Math.round(top) + 'px'
-      panel.style.right = 'auto'
+      schedulePanelDrag()
     })
     function endPanelDrag(ev) {
       if (panelDrag === null) return
+      if (ev && typeof ev.clientX === 'number') {
+        panelDrag.lx = ev.clientX
+        panelDrag.ly = ev.clientY
+      }
+      // pointerup 之前可能还有一帧没落地：同步 flush 一次，位置才不会停在上一帧
+      if (panelDrag.moved === true) flushPanelDrag()
       var moved = panelDrag.moved
       panelDrag = null
       try {
@@ -6973,7 +7485,10 @@
       } catch (e) {
         /* ignore */
       }
-      if (panel) panel.removeAttribute('data-dragging')
+      if (panel) {
+        panel.removeAttribute('data-dragging')
+        panel.removeAttribute('data-resizing')
+      }
       if (moved) rememberPanelPos()
     }
     head.addEventListener('pointerup', endPanelDrag)

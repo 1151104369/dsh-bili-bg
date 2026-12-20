@@ -252,6 +252,10 @@ async function main() {
     run('node', [path.join(ROOT, 'tests', 'client.mjs')])
     log('测试', 'mse.mjs')
     run('node', [path.join(ROOT, 'tests', 'mse.mjs')])
+    log('测试', 'rangestream.mjs')
+    run('node', [path.join(ROOT, 'tests', 'rangestream.mjs')])
+    log('测试', 'danmaku.mjs')
+    run('node', [path.join(ROOT, 'tests', 'danmaku.mjs')])
     if (SMOKE) {
       log('测试', 'smoke.mjs（联网，稍慢）')
       run('node', [path.join(ROOT, 'tests', 'smoke.mjs')])
