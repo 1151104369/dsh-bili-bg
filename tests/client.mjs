@@ -14,6 +14,8 @@ import {
   qualityHeight,
   pgcFriendlyMessage,
   parsePgcEpisodeNumber,
+  mapPgcArcPages,
+  mapPgcSections,
   mapPgcFollowItem,
   mapPgcIndexItem,
 } from '../lib/bili.js'
@@ -322,6 +324,15 @@ function findByClass(node, cls) {
     if (hit) return hit
   }
   return null
+}
+
+/** 模拟用户在下拉里选择分组：改 value + 派发 change。 */
+function chooseEpisodeGroup(root, key) {
+  const sel = findByClass(root, 'dsbili-episode-select')
+  if (!sel) return null
+  sel.value = key
+  sel.emit('change')
+  return sel
 }
 
 function findByText(node, text) {
@@ -2288,20 +2299,32 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
     !!pgcPageBtns[1] && pgcPageBtns[1].getAttribute('data-badge') === '会员' && !pgcPageBtns[0].hasAttribute('data-badge'),
     pgcPageBtns.map((b) => b.getAttribute('data-badge')),
   )
-  const pgcEpisodeTabs = collectByClass(pgcDoc.body, 'dsbili-episode-tab')
-  const sectionTabs = pgcEpisodeTabs.filter((t) => /^sec:/.test(String(t.getAttribute('data-tab') || '')))
+  const pgcGroupSel = findByClass(pgcDoc.body, 'dsbili-episode-select')
+  const pgcGroupOpts = collectByClass(pgcDoc.body, 'dsbili-episode-option')
+  const pgcGroupHeads = collectByClass(pgcDoc.body, 'dsbili-episode-optgroup').map((g) => g.getAttribute('label'))
   ok(
-    'pgc trailers are same-level tabs',
-    sectionTabs.length === 2 &&
-      String(sectionTabs[0].textContent).indexOf('预告其他') === 0 &&
-      String(sectionTabs[1].textContent).indexOf('预告/花絮') === 0 &&
-      pgcEpisodeTabs.some((t) => t.getAttribute('data-tab') === 'main' && t.getAttribute('data-on') === '1'),
-    pgcEpisodeTabs.map((t) => t.textContent),
+    'pgc episode groups use one select with 正片 / PV·花絮 optgroups',
+    !!pgcGroupSel &&
+      pgcGroupHeads.length === 2 &&
+      pgcGroupHeads[0] === '正片' &&
+      pgcGroupHeads[1] === 'PV / 花絮' &&
+      pgcGroupSel.value === 'main',
+    pgcGroupHeads,
   )
-  if (sectionTabs[0]) {
-    sectionTabs[0].emit('click')
-    await new Promise((r) => setTimeout(r, 40))
-  }
+  ok(
+    'pgc select lists main + all trailer groups',
+    pgcGroupOpts.length === 3 &&
+      pgcGroupOpts[0].value === 'main' &&
+      pgcGroupOpts[0].textContent === '正片 · 共3话' &&
+      pgcGroupOpts[1].value === 'sec:0' &&
+      String(pgcGroupOpts[1].textContent).indexOf('预告其他') === 0 &&
+      pgcGroupOpts[2].value === 'sec:1' &&
+      String(pgcGroupOpts[2].textContent).indexOf('预告/花絮') === 0,
+    pgcGroupOpts.map((o) => o.value + '=' + o.textContent),
+  )
+  ok('legacy episode tab buttons are gone', collectByClass(pgcDoc.body, 'dsbili-episode-tab').length === 0)
+  chooseEpisodeGroup(pgcDoc.body, 'sec:0')
+  await new Promise((r) => setTimeout(r, 40))
   const pgcSectionBtns = collectByClass(pgcDoc.body, 'dsbili-section-btn')
   ok(
     'section tab renders its own episodes',
@@ -2353,11 +2376,8 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   ok('pgc section download carries its ep', pgcDownBodies.length > 1 && pgcDownBodies[pgcDownBodies.length - 1].ep === 200, pgcDownBodies[pgcDownBodies.length - 1])
 
   // 点「第2话」按钮 → 用 ep=124 重新解析，pid 跟着更新（section 的 pid=0 不能拦住选集）。
-  const mainTabAfterSection = collectByClass(pgcDoc.body, 'dsbili-episode-tab').find((t) => t.getAttribute('data-tab') === 'main')
-  if (mainTabAfterSection) {
-    mainTabAfterSection.emit('click')
-    await new Promise((r) => setTimeout(r, 40))
-  }
+  chooseEpisodeGroup(pgcDoc.body, 'main')
+  await new Promise((r) => setTimeout(r, 40))
   const mainBtnsAfterSection = collectByClass(pgcDoc.body, 'dsbili-page-btn')
   if (mainBtnsAfterSection[1]) mainBtnsAfterSection[1].emit('click')
   await new Promise((r) => setTimeout(r, 160))
@@ -2741,7 +2761,19 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
       const mP = /[?&]p=(\d+)/.exec(u)
       const pid = mP ? Number(mP[1]) : 1
       const bigSeason = mSs && mSs[1] === '21288'
-      const mediumSeason = mSs && mSs[1] === '28747'
+      const mediumSeason =
+        (mSs && mSs[1] === '28747') || (mEp && Number(mEp[1]) >= 200000 && Number(mEp[1]) < 200205)
+      const mediumArcs = [
+        { index: 0, title: '风起天南', label: '1-17：风起天南', pageIndex: 0, start: 1, end: 17, count: 17 },
+        { index: 1, title: '燕家堡之战', label: '18-21：燕家堡之战', pageIndex: 1, start: 18, end: 21, count: 4 },
+        { index: 2, title: '魔道争锋', label: '22-46：魔道争锋', pageIndex: 2, start: 22, end: 46, count: 25 },
+        { index: 3, title: '再别天南', label: '47-60：再别天南', pageIndex: 3, start: 47, end: 60, count: 14 },
+        { index: 4, title: '初入星海', label: '61-72：初入星海', pageIndex: 4, start: 61, end: 72, count: 12 },
+        { index: 5, title: '星海飞驰', label: '73-124：星海飞驰', pageIndex: 5, start: 73, end: 124, count: 52 },
+        { index: 6, title: '外海风云', label: '125-152：外海风云', pageIndex: 6, start: 125, end: 152, count: 28 },
+        { index: 7, title: '重返天南', label: '153-176：重返天南', pageIndex: 7, start: 153, end: 176, count: 24 },
+        { index: 8, title: '慕兰之战', label: '177-206：慕兰之战', pageIndex: 8, start: 177, end: 205, count: 29 },
+      ]
       const pages = bigSeason
         ? Array.from({ length: 4552 }, (_, i) => ({
             page: i + 1,
@@ -2774,7 +2806,20 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
               sectionTitle: '修仙之旅',
             })),
           }]
-        : []
+        : mediumSeason
+          ? [{
+              title: '特别花絮',
+              episodes: Array.from({ length: 5 }, (_, i) => ({
+                epId: 300000 + i,
+                cid: 1,
+                epLabel: '花絮' + (i + 1),
+                title: '花絮' + (i + 1),
+                duration: 30,
+                section: true,
+                sectionTitle: '特别花絮',
+              })),
+            }]
+          : []
       payload = {
         ok: true,
         pgc: true,
@@ -2792,6 +2837,11 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
         src: '/dsh-bili/media?ep=900&cid=1',
         pages,
         sections,
+        arcs: mediumSeason ? mediumArcs : [],
+      }
+      if (mediumSeason) {
+        // 和真实 /play 一样：用 ss 入口时也会带回账号/当前选中的具体 epId，供当前集高亮。
+        payload.epId = 200000 + Math.max(1, pid) - 1
       }
     } else if (u.includes('/queue')) payload = { ok: true, list: [{ bvid: 'BV1OLD', title: '推荐旧内容', pic: 'http://i0.hdslb.com/old.jpg', owner: 'UP主', duration: 60, tname: '测试分区' }] }
     else if (u.includes('/dm')) payload = { ok: true, list: [] }
@@ -2938,27 +2988,24 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
   api.play('ss21288')
   await new Promise((r) => setTimeout(r, 220))
   const hugePageBtns = collectByClass(doc.body, 'dsbili-page-btn')
-  const hugeTabs = collectByClass(doc.body, 'dsbili-episode-tab')
+  const hugeSel = findByClass(doc.body, 'dsbili-episode-select')
+  const hugeOpts = collectByClass(doc.body, 'dsbili-episode-option')
   ok(
     'pgc entry: huge season is paged, not thousands of buttons',
-    hugePageBtns.length === 50 && hugeTabs.some((t) => t.getAttribute('data-tab') === 'main' && t.getAttribute('data-on') === '1'),
-    { n: hugePageBtns.length, tabs: hugeTabs.map((t) => t.textContent) },
+    hugePageBtns.length === 50 && !!hugeSel && hugeSel.value === 'main' && hugeOpts.length === 2,
+    { n: hugePageBtns.length, value: hugeSel && hugeSel.value, opts: hugeOpts.map((o) => o.value) },
   )
-  const hugeSectionTab = hugeTabs.find((t) => /^sec:/.test(String(t.getAttribute('data-tab') || '')))
   ok(
-    'huge section groups are tabs, not rendered inline',
-    !!hugeSectionTab && collectByClass(doc.body, 'dsbili-section-btn').length === 0,
+    'huge section groups are dropdown options, not rendered inline',
+    !!hugeSel &&
+      hugeOpts.some((o) => o.value === 'sec:0' && String(o.textContent).indexOf('修仙之旅') === 0) &&
+      collectByClass(doc.body, 'dsbili-section-btn').length === 0,
   )
-  if (hugeSectionTab) {
-    hugeSectionTab.emit('click')
-    await new Promise((r) => setTimeout(r, 30))
-    ok('huge section tab renders first 50', collectByClass(doc.body, 'dsbili-section-btn').length === 50)
-  }
-  const mainTabForHuge = collectByClass(doc.body, 'dsbili-episode-tab').find((t) => t.getAttribute('data-tab') === 'main')
-  if (mainTabForHuge) {
-    mainTabForHuge.emit('click')
-    await new Promise((r) => setTimeout(r, 30))
-  }
+  chooseEpisodeGroup(doc.body, 'sec:0')
+  await new Promise((r) => setTimeout(r, 30))
+  ok('huge section option renders first 50', collectByClass(doc.body, 'dsbili-section-btn').length === 50)
+  chooseEpisodeGroup(doc.body, 'main')
+  await new Promise((r) => setTimeout(r, 30))
   const jumpInput = findByClass(doc.body, 'dsbili-episode-page-input')
   ok('pgc entry: pager has page jump input', !!jumpInput)
   if (jumpInput) {
@@ -2972,17 +3019,64 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
       jumped[0] && jumped[0].textContent,
     )
   }
-  // 205 话仍在网格阈值内：用户能直接点集数，不要退化成紧凑选择器。
-  api.play('ss28747')
+  // 205 话的《凡人修仙传》：官方 9 个篇章进入同一个下拉；选篇章后只渲染该篇章的集。
+  api.play('ss28747', { pid: 1 })
   await new Promise((r) => setTimeout(r, 220))
+  const mediumSel = findByClass(doc.body, 'dsbili-episode-select')
+  const mediumOpts = collectByClass(doc.body, 'dsbili-episode-option')
+  const mediumGroups = collectByClass(doc.body, 'dsbili-episode-optgroup').map((g) => g.getAttribute('label'))
+  ok(
+    'arc dropdown lists 9 official arcs under 正片 and extras under PV / 花絮',
+    !!mediumSel &&
+      mediumOpts.length === 10 &&
+      mediumGroups.join('|') === '正片|PV / 花絮' &&
+      mediumOpts[0].value === 'arc:0' &&
+      mediumOpts[0].textContent === '1-17：风起天南' &&
+      mediumOpts[5].value === 'arc:5' &&
+      mediumOpts[5].textContent === '73-124：星海飞驰' &&
+      mediumOpts[8].textContent === '177-206：慕兰之战' &&
+      mediumOpts[9].value === 'sec:0',
+    mediumOpts.map((o) => o.value + '=' + o.textContent),
+  )
   const mediumPageBtns = collectByClass(doc.body, 'dsbili-page-btn')
   ok(
-    '205-episode season is paged 50 per page',
-    mediumPageBtns.length === 50 &&
-      !collectByClass(doc.body, 'dsbili-pages').some((n) => n.getAttribute('data-compact') === '1') &&
-      !!findByClass(doc.body, 'dsbili-episode-pager'),
-    mediumPageBtns.length,
+    'arc dropdown defaults to the arc containing current episode',
+    mediumSel.value === 'arc:0' &&
+      mediumPageBtns.length === 17 &&
+      mediumPageBtns[0].textContent === '第1话' &&
+      mediumPageBtns[16].textContent === '第17话' &&
+      mediumPageBtns[16].getAttribute('data-page') === '17' &&
+      findByClass(doc.body, 'dsbili-episode-pager').hasAttribute('hidden'),
+    { value: mediumSel.value, n: mediumPageBtns.length, last: mediumPageBtns[16] && mediumPageBtns[16].textContent },
   )
+  chooseEpisodeGroup(doc.body, 'arc:5')
+  await new Promise((r) => setTimeout(r, 30))
+  const arc5Btns = collectByClass(doc.body, 'dsbili-page-btn')
+  ok(
+    'selecting 星海飞驰 shows only its 52 episodes, 50 per page with global numbering',
+    findByClass(doc.body, 'dsbili-episode-select').value === 'arc:5' &&
+      arc5Btns.length === 50 &&
+      arc5Btns[0].textContent === '第73话' &&
+      arc5Btns[0].getAttribute('data-page') === '73' &&
+      arc5Btns[49].getAttribute('data-page') === '122',
+    { n: arc5Btns.length, first: arc5Btns[0] && arc5Btns[0].textContent, last: arc5Btns[49] && arc5Btns[49].getAttribute('data-page') },
+  )
+  const arc5PagerNext = collectByClass(doc.body, 'dsbili-pager-btn').find((b) => b.textContent === '下一页')
+  ok('arc with >50 episodes keeps the pager', !!arc5PagerNext)
+  if (arc5Btns[0]) {
+    const beforeClicks = playCalls.length
+    arc5Btns[0].emit('click')
+    await new Promise((r) => setTimeout(r, 160))
+    ok(
+      'clicking arc episode uses its global page (第73话 → p=73)',
+      playCalls.length > beforeClicks &&
+        /[?&]ep=200072/.test(playCalls[playCalls.length - 1]) &&
+        /[?&]p=73/.test(playCalls[playCalls.length - 1]),
+      playCalls[playCalls.length - 1],
+    )
+  }
+  const arc5SelectAfterPlay = findByClass(doc.body, 'dsbili-episode-select')
+  ok('after playing arc episode the dropdown stays on that arc', !!arc5SelectAfterPlay && arc5SelectAfterPlay.value === 'arc:5', arc5SelectAfterPlay && arc5SelectAfterPlay.value)
   const pagerNext = collectByClass(doc.body, 'dsbili-pager-btn').find((b) => b.textContent === '下一页')
   if (pagerNext) {
     const beforeInfo = findByClass(doc.body, 'dsbili-page-info')
@@ -2993,13 +3087,29 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
     const afterInfo = findByClass(doc.body, 'dsbili-page-info')
     const afterPage = Number((/第\s*(\d+)/.exec(String(afterInfo && afterInfo.textContent)) || [])[1]) || 1
     ok(
-      'episode pager moves to next 50',
-      secondPageBtns.length === Math.min(50, 205 - beforePage * 50) &&
-        afterPage === beforePage + 1 &&
-        secondPageBtns[0].textContent === '第' + (beforePage * 50 + 1) + '话',
+      'arc pager moves to next 50 within the selected arc',
+      beforePage === 1 &&
+        afterPage === 2 &&
+        secondPageBtns.length === 2 &&
+        secondPageBtns[0].textContent === '第123话' &&
+        secondPageBtns[0].getAttribute('data-page') === '123' &&
+        secondPageBtns[1].textContent === '第124话',
       { n: secondPageBtns.length, beforePage, afterPage, first: secondPageBtns[0] && secondPageBtns[0].textContent },
     )
   }
+  api.play('ss28747', { pid: 156 })
+  await new Promise((r) => setTimeout(r, 220))
+  const autoSel = findByClass(doc.body, 'dsbili-episode-select')
+  const autoBtns = collectByClass(doc.body, 'dsbili-page-btn')
+  ok(
+    'opening episode 156 auto-selects 重返天南 and highlights the current ep',
+    !!autoSel &&
+      autoSel.value === 'arc:7' &&
+      autoBtns.length === 24 &&
+      autoBtns[0].textContent === '第153话' &&
+      autoBtns.some((b) => b.textContent === '第156话' && b.getAttribute('data-on') === '1'),
+    { value: autoSel && autoSel.value, n: autoBtns.length, on: autoBtns.filter((b) => b.getAttribute('data-on') === '1').map((b) => b.textContent) },
+  )
 // ── 启动竞态：状态选中番剧，auth 先按默认来源拉了推荐，恢复后必须重新拉番剧 ──
 {
   const doc = makeDocument()
@@ -3084,6 +3194,101 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
 
 // 清理主 runtime 的轮询定时器，否则下载轮询会让测试进程无法退出。
 api.teardown()
+
+// ── 官方篇章 pages_meta 纯函数：过滤预告占位、按篇章切片、普通番剧不生成空篇章 ──
+{
+  const mkEp = (id, title, longTitle, badge = '') => ({
+    id,
+    cid: 1000 + id,
+    title,
+    long_title: longTitle,
+    badge,
+    duration: 1200000,
+    bvid: 'BV' + id,
+  })
+  const mapped = mapPgcArcPages({
+    pages_meta: [
+      { page_index: 1, title: '3-4：燕家堡之战', arc_title: '燕家堡之战' },
+      { page_index: 0, title: '1-2：风起天南', arc_title: '风起天南' },
+    ],
+    pages: [
+      { page_index: 1, episodes: [mkEp(3, '3', '燕家堡之战1重制版', '限免'), mkEp(99, '4', '燕家堡之战2 预告', '预告')] },
+      { page_index: 0, episodes: [mkEp(1, '1', '凡人风起天南1重制版'), mkEp(2, '2', '凡人风起天南2重制版', '限免')] },
+    ],
+  })
+  ok(
+    'arc mapping sorts pages and filters 预告 placeholders',
+    mapped.episodes.length === 3 &&
+      mapped.episodes.map((e) => e.epId).join(',') === '1,2,3' &&
+      mapped.episodes.map((e) => e.page).join(',') === '1,2,3' &&
+      mapped.episodes[2].longTitle === '燕家堡之战1重制版' &&
+      mapped.episodes[2].epLabel === '第3话',
+    mapped.episodes.map((e) => [e.epId, e.page, e.epLabel, e.badge]),
+  )
+  ok(
+    'arc mapping gives start/end/count in global episode numbers',
+    mapped.arcs.length === 2 &&
+      mapped.arcs[0].title === '风起天南' &&
+      mapped.arcs[0].label === '1-2：风起天南' &&
+      mapped.arcs[0].start === 1 &&
+      mapped.arcs[0].end === 2 &&
+      mapped.arcs[0].count === 2 &&
+      mapped.arcs[1].title === '燕家堡之战' &&
+      mapped.arcs[1].start === 3 &&
+      mapped.arcs[1].end === 3 &&
+      mapped.arcs[1].count === 1,
+    mapped.arcs,
+  )
+  const noArcs = mapPgcArcPages({
+    pages_meta: [{ page_index: 0, title: '1-2' }],
+    pages: [{ page_index: 0, episodes: [mkEp(1, '1', '第一话'), mkEp(2, '2', '第二话')] }],
+  })
+  ok(
+    'season without arc_title stays a flat main list',
+    noArcs.arcs.length === 0 && noArcs.episodes.length === 2 && noArcs.episodes[0].epLabel === '第1话',
+    noArcs.arcs,
+  )
+  const mappedSections = mapPgcSections({
+    section: [
+      {
+        title: 'UP论道',
+        type: 5,
+        episodes: [
+          { id: 215048, cid: 0, ep_id: 0, aid: 116729191601860, title: 'BV视频', link: 'https://www.bilibili.com/video/BV18CEY6oEyH', link_type: 'BVID' },
+          { id: 208234, cid: 0, ep_id: 0, aid: 114317617861872, title: 'AV视频', link: 'https://www.bilibili.com/video/av114317617861872', link_type: 'AVID' },
+          { id: 1, cid: 0, ep_id: 0, title: '没有可播链接' },
+        ],
+      },
+      { title: '特别花絮', type: 2, episodes: [mkEp(5, '花絮', '')] },
+    ],
+  })
+  const upGuests = mappedSections[0]
+  const bts = mappedSections[1]
+  ok(
+    'UP论道 BV/AV entries are kept as external items (cid-less entry dropped)',
+    mappedSections.length === 2 &&
+      upGuests.title === 'UP论道' &&
+      upGuests.episodes.length === 2 &&
+      upGuests.episodes[0].external === true &&
+      upGuests.episodes[0].bvid === 'BV18CEY6oEyH' &&
+      upGuests.episodes[0].epId === 0 &&
+      upGuests.episodes[0].cid === 0 &&
+      upGuests.episodes[0].section === true &&
+      upGuests.episodes[1].external === true &&
+      upGuests.episodes[1].bvid === '' &&
+      upGuests.episodes[1].aid === 114317617861872,
+    upGuests.episodes.map((e) => [e.epId, e.bvid, e.aid, e.external]),
+  )
+  ok(
+    'normal 特别花絮 section entries stay PGC episodes',
+    bts.title === '特别花絮' &&
+      bts.episodes.length === 1 &&
+      bts.episodes[0].external === false &&
+      bts.episodes[0].epId === 5 &&
+      bts.episodes[0].cid === 1005,
+    bts.episodes[0],
+  )
+}
 
 console.log(`\n${pass} checks passed`)
 // 测试里会创建多个独立运行时；个别 UI one-shot 定时器不保证在 teardown 前到期，

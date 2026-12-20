@@ -276,7 +276,7 @@
     pages: [],
     // 选集网格分页（每页 50 集）；NULL/越界时按当前集号自动落页。
     episodePage: 1,
-    // 选集顶部的横向菜单：main / sec:<index> / collection
+    // 选集分组下拉当前项：arc:<index> / main / sec:<index> / collection
     episodeTab: 'main',
     // 番剧试看：trial=平台只给了试看片段（UI 必须明确标注），fullDuration=正片总长（秒）。
     trial: false,
@@ -5668,15 +5668,46 @@
     var hasSections = sections.some((g) => g && Array.isArray(g.episodes) && g.episodes.length > 0)
     var hasCollection = seasonEps.length > 1
 
-    // 同级菜单：正片选集 / 每个预告花絮分组 / UP 主合集。
+    // 下拉分组：正片（官方篇章）/ PV·花絮（官方 section）/ 合集。
+    // 没有篇章数据的普通番剧仍是一个「正片」选项，行为与旧横向标签一致。
+    var arcs = isPgc && st.current && Array.isArray(st.current.arcs) ? st.current.arcs : []
     var tabs = []
     if (pages.length > 0) {
-      tabs.push({
-        key: 'main',
-        label: '选集' + (pages.length > 1 ? ' · ' + pages.length : ''),
-        kind: 'page',
-        items: pages,
-      })
+      var arcTabs = []
+      for (var ai = 0; ai < arcs.length; ai += 1) {
+        var arc = arcs[ai]
+        var arcStart = Math.max(1, Math.floor(Number(arc && arc.start) || 0))
+        var arcEnd = Math.min(pages.length, Math.floor(Number(arc && arc.end) || 0))
+        if (!(arcEnd >= arcStart)) continue
+        arcTabs.push({
+          key: 'arc:' + ai,
+          group: '正片',
+          kind: 'page',
+          label: String((arc && (arc.label || arc.title)) || '').trim() || '篇章 ' + arcStart + '-' + arcEnd,
+          items: pages.slice(arcStart - 1, arcEnd),
+          offset: arcStart - 1,
+        })
+      }
+      // 只有当篇章从第 1 话到最后 1 话连续、完整覆盖正片时才采用；否则退回单个主列表。
+      var arcsCovered = arcTabs.length > 0 && arcTabs[0].offset === 0
+      var arcNext = 1
+      for (var aci = 0; arcsCovered && aci < arcTabs.length; aci += 1) {
+        if (arcTabs[aci].offset + 1 !== arcNext) arcsCovered = false
+        arcNext = arcTabs[aci].offset + arcTabs[aci].items.length + 1
+      }
+      if (arcNext - 1 !== pages.length) arcsCovered = false
+      if (arcsCovered) {
+        tabs = tabs.concat(arcTabs)
+      } else {
+        tabs.push({
+          key: 'main',
+          group: isPgc ? '正片' : '分P',
+          label: isPgc ? '正片 · 共' + pages.length + '话' : '分P · 共' + pages.length + 'P',
+          kind: 'page',
+          items: pages,
+          offset: 0,
+        })
+      }
     }
     for (var gi = 0; gi < sections.length; gi += 1) {
       var group = sections[gi]
@@ -5685,6 +5716,7 @@
       var groupTitle = /^(其他|花絮|PV|预告|预告片)$/.test(rawGroupTitle) ? '预告/花絮' : rawGroupTitle
       tabs.push({
         key: 'sec:' + gi,
+        group: 'PV / 花絮',
         label: groupTitle + ' · ' + group.episodes.length,
         kind: 'section',
         items: group.episodes,
@@ -5694,6 +5726,7 @@
     if (hasCollection) {
       tabs.push({
         key: 'collection',
+        group: '合集',
         label: '合集 · ' + seasonEps.length,
         kind: 'collection',
         items: seasonEps,
@@ -5721,9 +5754,13 @@
 
     function currentIndexIn(tab) {
       if (!tab) return -1
-      if (tab.kind === 'page') return Math.max(0, (Number(st.pid) || 1) - 1)
+      if (tab.kind === 'page') {
+        var local = (Number(st.pid) || 1) - 1 - (Number(tab.offset) || 0)
+        return local >= 0 && local < tab.items.length ? local : -1
+      }
       if (tab.kind === 'section') {
-        return tab.items.findIndex((e) => Number(e.epId) === curEpId)
+        if (!(curEpId > 0)) return -1
+        return tab.items.findIndex((e) => e && e.external !== true && Number(e.epId) === curEpId)
       }
       if (tab.kind === 'collection') {
         return tab.items.findIndex((e) => st.current && e.bvid === st.current.bvid)
@@ -5744,15 +5781,29 @@
         }
       }
     }
+    // 正片按篇章拆分后，'main' 不再是有效 key：按当前 pid 落在哪个篇章来自动选中。
+    if (!activeTab && isPgc && arcs.length && Number(st.pid) > 0) {
+      for (var aci2 = 0; aci2 < tabs.length; aci2 += 1) {
+        var at = tabs[aci2]
+        if (at.kind === 'page' && at.offset !== undefined && st.pid > at.offset && st.pid <= at.offset + at.items.length) {
+          activeTab = at
+          break
+        }
+      }
+    }
     if (!activeTab) activeTab = tabs[0]
-    st.episodeTab = activeTab.key
+    if (st.episodeTab !== activeTab.key) {
+      st.episodeTab = activeTab.key
+      // 换到另一个篇章时要按篇章内位置重新落页（不能沿用按全季集号算的页码）。
+      if (activeTab.kind === 'page' && arcs.length) st.episodePage = pageForTab(activeTab)
+    }
 
     if (episodeSummaryEl !== null) {
       var summary = '选集'
       if (isPgc) {
         var label = st.current && st.current.epLabel ? st.current.epLabel : '第' + Math.max(1, Number(st.pid) || 1) + '话'
         summary = pages.length > 1 ? '选集 · ' + label + ' / 共' + pages.length + '话' : '选集'
-        if (hasSections) summary += ' · 含预告'
+        if (hasSections) summary += ' · 含PV/花絮'
       } else if (hasCollection) {
         summary = '合集 · ' + (season.title || '播放列表') + ' · ' + seasonEps.length + ' 集'
         if (pages.length > 1) summary += ' · 分P' + pages.length
@@ -5763,24 +5814,43 @@
     }
     applyEpisodeOpen()
 
-    // 菜单：横向滚动，同一时间只有一个 active。
+    // 分组下拉：optgroup (正片 / PV·花絮 / 合集) + option (篇章 / 分类)。
     while (sectionWrap.children && sectionWrap.children.length) sectionWrap.removeChild(sectionWrap.children[0])
-    for (var ti2 = 0; ti2 < tabs.length; ti2 += 1) {
-      ;(function (tab) {
-        var tabBtn = el('button', 'dsbili-btn dsbili-episode-tab', tab.label)
-        tabBtn.setAttribute('data-tab', tab.key)
-        tabBtn.setAttribute('data-on', tab.key === activeTab.key ? '1' : '0')
-        tabBtn.addEventListener('click', function () {
-          if (st.episodeTab === tab.key) return
-          st.episodeTab = tab.key
-          st.episodePage = pageForTab(tab)
-          syncPages()
-        })
-        sectionWrap.appendChild(tabBtn)
-      })(tabs[ti2])
+    if (tabs.length <= 1) {
+      sectionWrap.setAttribute('hidden', '')
+    } else {
+      sectionWrap.removeAttribute('hidden')
+      var picker = el('select', 'dsbili-episode-select')
+      picker.id = 'dsbili-episode-select'
+      picker.setAttribute('aria-label', '选择选集分组')
+      picker.setAttribute('title', '选择篇章 / 分类')
+      var lastGroup = null
+      var groupEl = null
+      for (var ti2 = 0; ti2 < tabs.length; ti2 += 1) {
+        var tb = tabs[ti2]
+        var gName = tb.group || ''
+        if (gName && gName !== lastGroup) {
+          groupEl = el('optgroup', 'dsbili-episode-optgroup')
+          groupEl.setAttribute('label', gName)
+          picker.appendChild(groupEl)
+          lastGroup = gName
+        }
+        var opt = el('option', 'dsbili-episode-option', tb.label)
+        opt.value = tb.key
+        if (tb.key === activeTab.key) opt.setAttribute('selected', 'selected')
+        ;(groupEl || picker).appendChild(opt)
+      }
+      picker.value = activeTab.key
+      picker.addEventListener('change', function () {
+        var key = String(picker.value || '')
+        var tab = TAB_BY_KEY[key]
+        if (!tab || st.episodeTab === key) return
+        st.episodeTab = key
+        st.episodePage = pageForTab(tab)
+        syncPages()
+      })
+      sectionWrap.appendChild(picker)
     }
-    if (tabs.length <= 1) sectionWrap.setAttribute('hidden', '')
-    else sectionWrap.removeAttribute('hidden')
 
     // 统一内容区：当前菜单的 50 个条目。
     while (pageWrap.children && pageWrap.children.length) pageWrap.removeChild(pageWrap.children[0])
@@ -5793,59 +5863,83 @@
     var pageEnd = Math.min(items.length, pageStart + EPISODE_PAGE_SIZE)
 
     for (var idx = pageStart; idx < pageEnd; idx += 1) {
-      ;(function (globalIdx) {
-        var item = items[globalIdx]
+      ;(function (localIdx) {
+        var item = items[localIdx]
         var btn = null
         if (activeTab.kind === 'page') {
           var p = item
+          // 页码/分P号始终用全季全局序号（arc 选项的 items 是正片切片）。
+          var pageNumber = (Number(activeTab.offset) || 0) + localIdx + 1
           var label = isPgc
             ? p && p.epLabel
               ? p.epLabel
-              : '第' + (globalIdx + 1) + '话'
-            : 'P' + (globalIdx + 1) + (p && p.part ? ' · ' + p.part : '')
+              : '第' + pageNumber + '话'
+            : 'P' + pageNumber + (p && p.part ? ' · ' + p.part : '')
           btn = el('button', 'dsbili-btn dsbili-page-btn', label)
-          btn.setAttribute('data-page', String(globalIdx + 1))
+          btn.setAttribute('data-page', String(pageNumber))
           if (!isPgc && p && p.part) btn.setAttribute('data-part', p.part)
           if (isPgc && p && p.epId) btn.setAttribute('data-ep', String(p.epId))
           if (isPgc && p && p.badgeText) btn.setAttribute('data-badge', p.badgeText)
           btn.setAttribute(
             'title',
             isPgc
-              ? (p && p.epLabel ? p.epLabel : '第' + (globalIdx + 1) + '话') +
+              ? (p && p.epLabel ? p.epLabel : '第' + pageNumber + '话') +
                   (p && p.longTitle ? ' · ' + p.longTitle : '') +
                   (p && p.badgeText ? ' · ' + p.badgeText : '')
-              : 'P' + (globalIdx + 1) + (p && p.part ? ' · ' + p.part : ''),
+              : 'P' + pageNumber + (p && p.part ? ' · ' + p.part : ''),
           )
-          btn.setAttribute('data-on', (isPgc ? curEpId === Number(p && p.epId) : st.pid === globalIdx + 1) ? '1' : '0')
+          btn.setAttribute('data-on', (isPgc ? curEpId === Number(p && p.epId) : st.pid === pageNumber) ? '1' : '0')
           btn.addEventListener('click', function () {
             if (st.current === null) return
-            playPage(globalIdx + 1)
+            playPage(pageNumber)
           })
         } else if (activeTab.kind === 'section') {
           var sec = item
-          btn = el('button', 'dsbili-btn dsbili-section-btn', sec.epLabel || sec.title || '预告')
-          btn.setAttribute('data-ep', String(sec.epId))
+          var secExternal = sec.external === true && (!!sec.bvid || Number(sec.aid) > 0)
+          var secExternalKey = sec.bvid || String(Number(sec.aid) || '')
+          var secLabel = sec.epLabel || sec.title || '预告'
+          // UP论道标题是整句视频标题：按钮里省略，完整标题放 title 提示。
+          if (secExternal && secLabel.length > 26) secLabel = secLabel.slice(0, 26) + '…'
+          btn = el('button', 'dsbili-btn dsbili-section-btn', secLabel)
+          if (secExternal) {
+            if (sec.bvid) btn.setAttribute('data-bvid', sec.bvid)
+            else btn.setAttribute('data-aid', secExternalKey)
+          }
+          else btn.setAttribute('data-ep', String(sec.epId))
           btn.setAttribute('data-section', '1')
           if (sec.badgeText) btn.setAttribute('data-badge', sec.badgeText)
           btn.setAttribute(
             'title',
-            [activeTab.sectionTitle, sec.longTitle || sec.epLabel, sec.duration > 0 ? formatTime(sec.duration) : '']
+            [activeTab.sectionTitle, sec.longTitle || sec.title || sec.epLabel, sec.duration > 0 ? formatTime(sec.duration) : '']
               .filter(Boolean)
               .join(' · '),
           )
-          btn.setAttribute('data-on', curEpId === Number(sec.epId) ? '1' : '0')
+          btn.setAttribute(
+            'data-on',
+            (secExternal
+              ? !!(st.current &&
+                  ((sec.bvid && st.current.bvid === sec.bvid) ||
+                    (Number(sec.aid) > 0 && Number(st.current.aid) === Number(sec.aid))))
+              : curEpId === Number(sec.epId)) ? '1' : '0',
+          )
           btn.addEventListener('click', function () {
             if (!st.current) return
+            if (secExternal) {
+              // UP论道是普通 BV/AV 稿件：交给现有视频播放通路，不伪造成 ep。
+              loadAndPlay(secExternalKey, { pid: Number(sec.page) || 1, manual: true })
+              return
+            }
             if (Number(st.current.epId) === Number(sec.epId)) return
             loadAndPlay('ep' + sec.epId, { pid: 1, manual: true })
           })
         } else {
           var ep = item
-          btn = el('button', 'dsbili-btn dsbili-collection-btn', String(globalIdx + 1))
+          var seq = localIdx + 1
+          btn = el('button', 'dsbili-btn dsbili-collection-btn', String(seq))
           btn.setAttribute('data-bvid', ep.bvid)
           btn.setAttribute(
             'title',
-            '第' + (globalIdx + 1) + '集' + (ep.title ? ' · ' + ep.title : '') + (ep.duration > 0 ? ' · ' + formatTime(ep.duration) : ''),
+            '第' + seq + '集' + (ep.title ? ' · ' + ep.title : '') + (ep.duration > 0 ? ' · ' + formatTime(ep.duration) : ''),
           )
           btn.setAttribute('data-on', st.current && st.current.bvid === ep.bvid ? '1' : '0')
           btn.addEventListener('click', function () {
@@ -7750,12 +7844,10 @@
     pageWrap = el('div', 'dsbili-pages')
     pageWrap.setAttribute('hidden', '')
     episodeBox.appendChild(pageWrap)
-    // 选集/合集/预告花絮：同级横向菜单，同一时间只展开一个。
-    sectionWrap = el('div', 'dsbili-pages dsbili-sections dsbili-episode-tabs')
+    // 选集分组下拉：正片篇章 / PV·花絮分类 / 合集，同一时间只显示一个分组。
+    sectionWrap = el('div', 'dsbili-episode-picker')
     sectionWrap.setAttribute('hidden', '')
     episodeBox.insertBefore(sectionWrap, pageWrap)
-    // 鼠标悬停在选集标签上时，滚轮直接横向滚动标签（否则会滚面板/内容）。
-    bindHorizontalWheel(sectionWrap)
     episodePagerEl = el('div', 'dsbili-episode-pager')
     episodePagerEl.setAttribute('hidden', '')
     episodeBox.appendChild(episodePagerEl)

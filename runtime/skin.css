@@ -506,6 +506,60 @@ body:not([data-ds-dark-theme]) .dsbili-navbtn[data-active="1"] {
   display: none;
 }
 
+/* 选集分组下拉：正片（篇章）/ PV·花絮（官方分类）/ 合集 */
+.dsbili-episode-picker {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  margin-top: 4px;
+}
+.dsbili-episode-picker[hidden] {
+  display: none;
+}
+.dsbili-episode-select {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  cursor: pointer;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+  font-size: 11.5px;
+  font-family: inherit;
+}
+.dsbili-episode-select:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+body:not([data-ds-dark-theme]) .dsbili-episode-select {
+  background: rgba(20, 30, 45, 0.05);
+  border-color: rgba(20, 30, 45, 0.12);
+}
+.dsbili-episode-select option {
+  background: #1b1b1c;
+  color: #e6e6e6;
+}
+.dsbili-episode-select optgroup {
+  background: #1b1b1c;
+  color: #9fb4cc;
+  font-style: normal;
+}
+body:not([data-ds-dark-theme]) .dsbili-episode-select option {
+  background: #ffffff;
+  color: #111111;
+}
+body:not([data-ds-dark-theme]) .dsbili-episode-select optgroup {
+  background: #ffffff;
+  color: #4a5a6a;
+}
+/* UP论道外链条目：标题较长，按钮内省略（完整标题在 title 提示里） */
+.dsbili-section-btn[data-external="1"] {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* 固定底部 Mini Player：非播放页显示 */
 .dsbili-miniplayer {
   display: flex;
