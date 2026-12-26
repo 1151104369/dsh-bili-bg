@@ -2299,3 +2299,56 @@ body:not([data-ds-dark-theme]) .dsbili-settings-section-head {
   pointer-events: none;
   user-select: none;
 }
+
+/* ── 充电专属预览标识（与普通试看区别开）── */
+.dsbili-now-topline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dsbili-now-topline .dsbili-now-label {
+  margin-bottom: 0;
+}
+.dsbili-charge-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 194, 113, 0.40);
+  background: rgba(255, 176, 83, 0.15);
+  color: #ffd69a;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.dsbili-charge-badge[hidden] {
+  display: none;
+}
+body:not([data-ds-dark-theme]) .dsbili-charge-badge {
+  color: #8b4b08;
+  background: rgba(211, 119, 22, 0.10);
+  border-color: rgba(178, 97, 16, 0.32);
+}
+/* 本地预览窗口：浅色段是可播可跳的本机 Blob 范围，不是慢速整片下载百分比。 */
+.dsbili-progress {
+  height: 6px;
+}
+.dsbili-progress .dsbili-buffered span {
+  background: rgba(111, 219, 210, 0.72);
+}
+body:not([data-ds-dark-theme]) .dsbili-progress .dsbili-buffered span {
+  background: rgba(10, 135, 150, 0.50);
+}
+.dsbili-buffer-info {
+  margin-top: 3px;
+  font-size: 10px;
+  line-height: 1.4;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+.dsbili-buffer-info[hidden] {
+  display: none;
+}

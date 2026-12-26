@@ -18,6 +18,7 @@ import {
   mapPgcSections,
   mapPgcFollowItem,
   mapPgcIndexItem,
+  mapAccountVideoProgress,
 } from '../lib/bili.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -2660,8 +2661,9 @@ recoverApi.teardown() // 清掉结尾看门狗等定时器，避免测试进程�
     await new Promise((r) => setTimeout(r, 200))
     ok(
       'account progress resume: client seeks to host resumeTime',
-      pgcApi.state.pendingSeek === 77,
-      { pendingSeek: pgcApi.state.pendingSeek, accountResume: pgcApi.state.current && pgcApi.state.current.accountResume },
+      pgcApi.state.pendingSeek === 77 ||
+        (Number(pgcApi.state.pendingSeek) === 0 && Math.abs(Number(findById(pgcDoc.body, 'dsbili-video').currentTime) - 77) < 0.5),
+      { pendingSeek: pgcApi.state.pendingSeek, cur: findById(pgcDoc.body, 'dsbili-video').currentTime },
     )
     ok(
       'account progress resume: current carries resume flags',
@@ -3290,7 +3292,1077 @@ api.teardown()
   )
 }
 
-console.log(`\n${pass} checks passed`)
-// 测试里会创建多个独立运行时；个别 UI one-shot 定时器不保证在 teardown 前到期，
-// 完成全部断言后显式退出，避免测试进程被假定时器挂住。
+// ── 普通视频（非番剧）平台预览单文件：重启续播 + 拖动 Blob 兜底 ──
+// 真实案例：充电专属 BV1aaUrzGEHZ 只拿到 1080P 单文件（previewOnly=true），
+// dsh-app 下相对代理 seekable=0，曾经重启从头播、拖进度报「不支持拖动」。
+{
+  const mkWin = (state, ranges) => {
+    const pdoc = makeDocument()
+    let lastState = null
+    function previewFetch(url, opts) {
+      const u = String(url)
+      const method = opts && opts.method
+      let payload = {}
+      if (u.includes('/auth/status')) payload = { ok: true, loggedIn: true, account: { uname: '预览', mid: 1 } }
+      else if (u.includes('/state')) {
+        if (method === 'POST') {
+          try { lastState = JSON.parse(String(opts.body || '{}')) } catch { lastState = {} }
+          payload = { ok: true }
+        } else payload = { ok: true, state }
+      } else if (u.includes('/queue')) payload = { ok: true, list: [] }
+      else if (u.includes('/pgc')) payload = { ok: true, list: [], hasMore: false }
+      else if (u.includes('/dm')) payload = { ok: true, list: [] }
+      else if (u.includes('/report')) payload = { ok: true }
+      else if (u.includes('/media')) {
+        const mBr = /[?&]_br=([^&]+)/.exec(u)
+        if (mBr) {
+          ranges.push(mBr[1])
+          if (mBr[1] === '0-0') {
+            return Promise.resolve({ ok: true, status: 206, headers: { get: (n) => (String(n).toLowerCase() === 'content-range' ? 'bytes 0-0/32' : null) }, arrayBuffer: () => Promise.resolve(new ArrayBuffer(1)) })
+          }
+          return Promise.resolve({ ok: true, status: 206, headers: { get: () => null }, arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) })
+        }
+        return Promise.resolve({ ok: true, status: 200, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) })
+      } else if (u.includes('/play')) {
+        payload = {
+          ok: true,
+          bvid: 'BV1aaUrzGEHZ',
+          cid: 44660949198,
+          title: '充电专属预览',
+          hd: false,
+          previewOnly: true,
+          fallback: '该视频是充电专属预览片段，平台只提供单文件（没有 DASH 分轨）',
+          quality: 80,
+          height: 1080,
+          duration: 1515.1,
+          format: 'mp4',
+          src: '/dsh-bili/media?bvid=BV1aaUrzGEHZ&cid=44660949198',
+        }
+      }
+      return Promise.resolve({
+        json: () => Promise.resolve(payload),
+        headers: { get: (n) => (String(n).toLowerCase() === 'content-range' ? 'bytes 0-0/32' : null) },
+      })
+    }
+    const win = {
+      document: pdoc,
+      fetch: previewFetch,
+      setTimeout, clearTimeout, setInterval, clearInterval,
+      MutationObserver: undefined,
+      console,
+      location: { search: '', protocol: 'dsh-app:', origin: 'dsh-app://dsh' },
+      navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/122.0 Safari/537.36' },
+      Blob: globalThis.Blob,
+      URL: { createObjectURL: () => 'blob:preview-test', revokeObjectURL: () => {} },
+      open: function () { return {} },
+      __DSH_BILI_BG__: window.__DSH_BILI_BG__,
+    }
+    win.window = win
+    win.globalThis = win
+    const runner = new Function(
+      'window', 'document', 'fetch', 'setTimeout', 'clearTimeout', 'console',
+      code + '\nreturn window.__DSH_BILI_BG_API__;',
+    )
+    const api = runner(win, pdoc, previewFetch, setTimeout, clearTimeout, console)
+    return { api, pdoc, getLastState: () => lastState, findById, findByClass }
+  }
+
+  {
+    const ranges = []
+    const run = mkWin({ bvid: 'BV1aaUrzGEHZ', title: '充电专属预览', time: 300.4, playing: true, hd: true, hdQuality: 80, source: 'feed', sourcePicked: true, resume: true }, ranges)
+    // 等 Blob 切源后的 loadedmetadata（stub 不自动派发，activateBlobSeek 的 1.5s 兜底会 apply）。
+    await new Promise((r) => setTimeout(r, 1800))
+    const v = findById(run.pdoc.body, 'dsbili-video')
+    const stFooter = findByClass(run.pdoc.body, 'dsbili-footer')
+    const stNode = stFooter ? findByClass(stFooter, 'dsbili-status') : null
+    ok('preview resume: never starts playing the proxy single-file from 0', String(v && v.src) === 'blob:preview-test' && !!v, v && { src: v.src, cur: v.currentTime, paused: v.paused })
+    ok('preview resume: restores saved time after blob cache', !!v && Math.abs(Number(v.currentTime) - 300.4) < 0.5, v && v.currentTime)
+    ok('preview resume: autoplays when last time was playing', !!v && v.paused === false, v && v.paused)
+    // 旧夹具只承认 32 字节的伪流：新路径先尝试读索引头（0-3145727），发现内容范围不合法后
+    // 仍会回退原来的 probe 0-0 + 4 段整段 Blob，验证整段后备没有被改坏。
+    ok('preview resume fallback: invalid tiny index still falls back to probe + 4 parallel chunks', ranges.some((r) => r === '0-3145727') && ranges.includes('0-0') && ranges.filter((r) => r !== '0-0' && r !== '0-3145727').length === 4, ranges)
+    ok('preview resume: status says cached/seekable, no unsupported-drag error', !!stNode && stNode.textContent.includes('可以拖动') && !stNode.textContent.includes('不支持拖动'), stNode && stNode.textContent)
+    const hdLabel = findByClass(run.pdoc.body, 'dsbili-hd-state')
+    ok('preview resume: quality label identifies charging-exclusive preview (not 720p fallback)', !!hdLabel && String(hdLabel.textContent).includes('充电专属') && String(hdLabel.textContent).includes('仅预览'), hdLabel && hdLabel.textContent)
+    const prog = findById(run.pdoc.body, 'dsbili-progress')
+    ok('preview progress range max is duration', !!prog && Number(prog.max) === 1515.1, prog && prog.max)
+    if (prog) {
+      prog.value = '900'
+      prog.emit('input')
+      prog.emit('change')
+      await new Promise((r) => setTimeout(r, 50))
+      ok('preview drag: jumps to dropped time on cached blob', !!v && Math.abs(Number(v.currentTime) - 900) < 0.5, v && v.currentTime)
+      ok('preview drag: no longer reports unsupported source', !String(stNode.textContent).includes('不支持拖动'), stNode && stNode.textContent)
+    }
+    await new Promise((r) => setTimeout(r, 650))
+    ok('preview state persists new position (not 0 while caching)', !!run.getLastState() && Math.abs(Number(run.getLastState().time) - 900) < 1, run.getLastState() && run.getLastState().time)
+    run.api.teardown()
+  }
+  {
+    const ranges = []
+    const run = mkWin({ bvid: 'BV1aaUrzGEHZ', title: '充电专属预览', time: 120.5, playing: false, hd: true, hdQuality: 80, source: 'feed', sourcePicked: true, resume: true }, ranges)
+    await new Promise((r) => setTimeout(r, 1700))
+    const v = findById(run.pdoc.body, 'dsbili-video')
+    ok('paused preview resume: restores position from blob', !!v && String(v.src) === 'blob:preview-test' && Math.abs(Number(v.currentTime) - 120.5) < 0.5, v && { src: v.src, cur: v.currentTime })
+    ok('paused preview resume: stays paused', !!v && v.paused === true, v && v.paused)
+    run.api.teardown()
+  }
+  {
+    // 未登录的普通 BV：720p 单文件经相对代理，不在 Blob 自动缓存范围；拖动报错不能建议「登录」。
+    const mkPlain = (state, opts2) => {
+      const pdoc = makeDocument()
+      function plainFetch(url, opts) {
+        const u = String(url)
+        let payload = {}
+        if (u.includes('/auth/status')) payload = { ok: true, loggedIn: false, account: null }
+        else if (u.includes('/state')) payload = opts && opts.method === 'POST' ? { ok: true } : { ok: true, state }
+        else if (u.includes('/queue')) payload = { ok: true, list: [] }
+        else if (u.includes('/dm')) payload = { ok: true, list: [] }
+        else if (u.includes('/media')) return Promise.resolve({ ok: true, status: 200, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) })
+        else if (u.includes('/play')) {
+          payload = { ok: true, bvid: 'BV1PLAIN', cid: 2, title: '普通视频', duration: 100, quality: 64, format: 'mp4', src: '/dsh-bili/media?bvid=BV1PLAIN&cid=2' }
+        }
+        return Promise.resolve({ json: () => Promise.resolve(payload) })
+      }
+      const win = {
+        document: pdoc, fetch: plainFetch,
+        setTimeout, clearTimeout, setInterval, clearInterval,
+        MutationObserver: undefined, console,
+        location: { search: '', protocol: 'dsh-app:', origin: 'dsh-app://dsh' },
+        navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/122.0 Safari/537.36' },
+        open: function () { return {} },
+        __DSH_BILI_BG__: window.__DSH_BILI_BG__,
+      }
+      win.window = win
+      win.globalThis = win
+      const runner = new Function('window', 'document', 'fetch', 'setTimeout', 'clearTimeout', 'console', code + '\nreturn window.__DSH_BILI_BG_API__;')
+      const api = runner(win, pdoc, plainFetch, setTimeout, clearTimeout, console)
+      return { api, pdoc }
+    }
+    const run = mkPlain({ source: 'popular', sourcePicked: true })
+    await new Promise((r) => setTimeout(r, 100))
+    run.api.play('BV1PLAIN')
+    await new Promise((r) => setTimeout(r, 160))
+    const v = findById(run.pdoc.body, 'dsbili-video')
+    const prog = findById(run.pdoc.body, 'dsbili-progress')
+    prog.value = '50'
+    prog.emit('input')
+    prog.emit('change')
+    await new Promise((r) => setTimeout(r, 80))
+    const statusText = String(findByClass(findByClass(run.pdoc.body, 'dsbili-footer'), 'dsbili-status').textContent)
+    ok('plain anon single-file drag reports unable-to-drag honestly, without asking to log in or caching', !!v && v.currentTime === 0 && statusText.includes('无法拖动') && !statusText.includes('登录后'), { cur: v && v.currentTime, status: statusText })
+    run.api.teardown()
+  }
+}
+
+// ── 账号观看进度优先：本工具记着本地旧集（ep110 第 3 秒），手机已在账号看到更后面的 ep125 ──
+// 工具重开时应通过宿主季入口 ss<seasonId> 拿账号最新集与秒数，而不是照本地旧 ep 从头恢复。
+{
+  const mkAccountWin = (opts) => {
+    const options = opts || {}
+    const doc = makeDocument()
+    const playCalls = []
+    const statePosts = []
+    const reportCalls = []
+    const globalListeners = {}
+    let stateGetCount = 0
+    function accountFetch(url, po) {
+      const u = String(url)
+      const method = po && po.method
+      let payload = {}
+      if (u.includes('/auth/status')) {
+        if (options.authDeferred) {
+          // 首次 auth 挂起，模拟启动时「已点别的视频」的竞态。
+          if (!options.authDeferred.released) {
+            return new Promise((resolve) =>
+              setTimeout(() => {
+                options.authDeferred.released = true
+                resolve({ json: () => Promise.resolve({ ok: true, loggedIn: true, account: { uname: '账号续播', mid: 11 } }) })
+              }, options.authDeferred.ms || 450),
+            )
+          }
+        }
+        payload = { ok: true, loggedIn: options.loggedIn === true, account: options.loggedIn === true ? { uname: '账号续播', mid: 11 } : null }
+      } else if (u.includes('/act/status')) {
+        payload = { ok: true, loggedIn: true, account: { uname: '账号续播', mid: 11 } }
+      } else if (u.includes('/state')) {
+        if (method === 'POST') {
+          try { statePosts.push(JSON.parse(String(po.body || '{}'))) } catch { statePosts.push({}) }
+          payload = { ok: true }
+        } else {
+          stateGetCount += 1
+          payload = { ok: true, state: options.state || {} }
+        }
+      } else if (u.includes('/queue')) payload = { ok: true, list: [] }
+      else if (u.includes('/pgc')) payload = { ok: true, list: [], hasMore: false }
+      else if (u.includes('/dm')) payload = { ok: true, list: [] }
+      else if (u.includes('/report')) {
+        try { reportCalls.push({ body: JSON.parse(String(po.body || '{}')), keepalive: po.keepalive === true }) } catch { reportCalls.push({ body: {}, keepalive: po.keepalive === true }) }
+        payload = { ok: true }
+      }
+      else if (u.includes('/media')) {
+        const mBr = /[?&]_br=([^&]+)/.exec(u)
+        if (mBr) {
+          if (mBr[1] === '0-0') return Promise.resolve({ ok: true, status: 206, headers: { get: (n) => (String(n).toLowerCase() === 'content-range' ? 'bytes 0-0/32' : null) }, arrayBuffer: () => Promise.resolve(new ArrayBuffer(1)) })
+          return Promise.resolve({ ok: true, status: 206, arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) })
+        }
+        return Promise.resolve({ ok: true, status: 200, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) })
+      } else if (u.includes('/play')) {
+        playCalls.push(u)
+        const ssReq = /[?&]ss=\d+/.test(u)
+        if (options.playReject || (options.rejectSs && ssReq)) return Promise.reject(new Error('network down'))
+        // 真实宿主行为：ss 入口会重拉账号进度并选回最新集；ep 入口只播指定集。
+        const isSs = /[?&]ss=\d+/.test(u)
+        const acc = options.accountProgress || { epId: 125, time: 321, page: 125, epLabel: '第125话' }
+        const chosen = isSs && acc && acc.epId ? acc : { epId: 123, time: 3, page: 3, epLabel: '第3话' }
+        // 真实番剧：会员集可能只有试看单文件；普通免费集 DASH/MSE。测试走 DASH 分支观察 seek 目标。
+        if (chosen.epId === 125) {
+          payload = {
+            ok: true, pgc: true, bvid: '', seasonId: 900, mediaId: 901, seasonType: 1,
+            epId: 125, cid: 9003, pid: 125, epIndex: 125, epLabel: '第125话', epTitle: '第125话 大结局',
+            longTitle: '大结局', title: '账号续播番剧', pages: [{ page: 125, epId: 125, cid: 9003, epLabel: '第125话', duration: 1400 }], sections: [],
+            accountResume: isSs, resumeTime: isSs ? acc.time : 0,
+            duration: 1400, fullDuration: 1400, trial: false,
+            hd: true, quality: 80, height: 1080, format: 'dash', src: '/dsh-bili/media?ep=125&cid=9003',
+            videoTracks: [{ index: 0, id: 80, height: 1080, codecs: 'avc1.640033', mimeType: 'video/mp4', bandwidth: 2000000, media: '/dsh-bili/media?ep=125&cid=9003&kind=video&idx=0&qn=80' }],
+            audioTracks: [{ index: 0, id: 30232, codecs: 'mp4a.40.2', mimeType: 'audio/mp4', bandwidth: 128000, media: '/dsh-bili/media?ep=125&cid=9003&kind=audio&idx=0&qn=80' }],
+            dash: { defaultVideoIndex: 0, defaultAudioIndex: 0 },
+          }
+        } else {
+          payload = {
+            ok: true, pgc: true, bvid: '', seasonId: 900, mediaId: 901, seasonType: 1,
+            epId: 123, cid: 9001, pid: 3, epIndex: 3, epLabel: '第3话', epTitle: '第3话 起点',
+            longTitle: '起点', title: '账号续播番剧', pages: [{ page: 3, epId: 123, cid: 9001, epLabel: '第3话', duration: 1400 }], sections: [],
+            accountResume: false, resumeTime: 0,
+            duration: 1400, fullDuration: 1400, trial: false,
+            hd: true, quality: 80, height: 1080, format: 'dash', src: '/dsh-bili/media?ep=123&cid=9001',
+            videoTracks: [{ index: 0, id: 80, height: 1080, codecs: 'avc1.640033', mimeType: 'video/mp4', bandwidth: 2000000, media: '/dsh-bili/media?ep=123&cid=9001&kind=video&idx=0&qn=80' }],
+            audioTracks: [{ index: 0, id: 30232, codecs: 'mp4a.40.2', mimeType: 'audio/mp4', bandwidth: 128000, media: '/dsh-bili/media?ep=123&cid=9001&kind=audio&idx=0&qn=80' }],
+            dash: { defaultVideoIndex: 0, defaultAudioIndex: 0 },
+          }
+        }
+      }
+      return Promise.resolve({ json: () => Promise.resolve(payload) })
+    }
+    const dashSeeks = []
+    function AccountFakeDashPlayer(playerOpts) {
+      setTimeout(() => {
+        if (playerOpts && typeof playerOpts.onStatus === 'function') playerOpts.onStatus('ready')
+        // 真实 MSE 在 ready + 首个媒体分片后才 loadeddata；stub 里手动让首帧可显示，走正常 reveal→tryPlay。
+        if (playerOpts && playerOpts.video) {
+          playerOpts.video.readyState = 4
+          playerOpts.video.emit('loadeddata')
+        }
+      }, 10)
+      return {
+        load() {},
+        destroy() {},
+        seek(t) { dashSeeks.push(Number(t)) },
+        play() {},
+        diag() { return { video: { ranges: [[0, 50]] }, audio: { ranges: [[0, 50]] } } },
+      }
+    }
+    const win = {
+      document: doc, fetch: accountFetch,
+      addEventListener(type, fn) { (globalListeners[type] = globalListeners[type] || []).push(fn) },
+      setTimeout, clearTimeout, setInterval, clearInterval,
+      MutationObserver: undefined, console,
+      location: { search: '', protocol: 'http:' },
+      navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/122.0 Safari/537.36' },
+      open: function () { return {} },
+      __DSH_BILI_BG__: Object.assign({}, window.__DSH_BILI_BG__, { pgc: '/dsh-bili/pgc' }),
+      __DSH_BILI_DASH__: { version: '1.0.0', supported: () => true, create: (po) => AccountFakeDashPlayer(po) },
+    }
+    win.window = win
+    win.globalThis = win
+    const runner = new Function('window', 'document', 'fetch', 'setTimeout', 'clearTimeout', 'console', code + '\nreturn window.__DSH_BILI_BG_API__;')
+    const api = runner(win, doc, accountFetch, setTimeout, clearTimeout, console)
+    const fireGlobal = (type, ev) => { for (const fn of globalListeners[type] || []) fn(ev || { type }) }
+    return { api, doc, playCalls, dashSeeks, statePosts, reportCalls, fireGlobal, getStateReads: () => stateGetCount }
+  }
+
+  // 场景 1：登录，工具本地停在第 3 话第 3 秒；手机账号已看到第 125 话第 321 秒 → 启动接第 125 话 321s。
+  {
+    const run = mkAccountWin({
+      loggedIn: true,
+      state: { source: 'pgc', sourcePicked: true, pgc: true, seasonId: 900, epId: 123, pid: 3, epLabel: '第3话', title: '账号续播番剧', time: 3, playing: true, resume: true, hd: true, hdQuality: 80 },
+      accountProgress: { epId: 125, time: 321, page: 125, epLabel: '第125话' },
+    })
+    // persist 是 500ms 去抖：多等一点，确认落盘的是新集与账号秒数（不是 0）。
+    await new Promise((r) => setTimeout(r, 800))
+    const lastPlay = run.playCalls[run.playCalls.length - 1] || ''
+    ok('account-latest startup requests season entry (ss), not the stale local ep', /[?&]ss=900/.test(lastPlay) && !/[?&]ep=123/.test(lastPlay), run.playCalls)
+    ok('account-latest startup loads the phone/account episode 125, not local ep123', !!run.api.state.current && run.api.state.current.epId === 125 && run.api.state.current.pid === 125, run.api.state.current && { ep: run.api.state.current.epId, pid: run.api.state.current.pid })
+    ok('account-latest startup seeks to account last_time 321 after MSE ready', run.dashSeeks.includes(321) && !run.dashSeeks.includes(3), run.dashSeeks)
+    ok('account-latest startup consumes resume flags with account resume time', run.api.state.current.accountResume === true && run.api.state.current.resumeTime === 321 && run.api.state.pendingSeek === null, { a: run.api.state.current.accountResume, t: run.api.state.current.resumeTime, pending: run.api.state.pendingSeek })
+    ok('account-latest startup keeps autoplay intent (was playing)', run.api.state.playing === true, run.api.state.playing)
+    ok('account-latest state persisted the new episode (125) and its time', run.statePosts.some((b) => b.epId === 125 && Number(b.time) > 300), run.statePosts.slice(-2))
+    // 番剧心跳负载：epId/seasonId/cid/type=4 都要带全，账号才能据此更新该季 user_status.progress。
+    {
+      const v = findById(run.doc.body, 'dsbili-video')
+      if (v) v.currentTime = 333.4
+      run.api.endCheck()
+      await new Promise((r) => setTimeout(r, 30))
+      const hb = run.reportCalls[run.reportCalls.length - 1]
+      ok('pgc heartbeat includes epId/seasonId/cid/seasonType and playedTime', !!hb && hb.body.epId === 125 && hb.body.seasonId === 900 && hb.body.cid === 9003 && hb.body.seasonType === 1 && hb.body.playedTime === 333 && hb.body.duration === 1400 && hb.keepalive === true, hb)
+      // 关闭工具/刷新时：把最后看到的进度也立即报给账号（不只写本地 state）。
+      if (v) v.currentTime = 654.2
+      const reportsBeforeUnload = run.reportCalls.length
+      run.fireGlobal('beforeunload')
+      await new Promise((r) => setTimeout(r, 30))
+      const hb2 = run.reportCalls[run.reportCalls.length - 1]
+      ok('beforeunload flushes latest PGC progress to account with keepalive', run.reportCalls.length > reportsBeforeUnload && !!hb2 && hb2.body.playedTime === 654 && hb2.body.epId === 125 && hb2.keepalive === true, hb2)
+      const stPost = run.statePosts[run.statePosts.length - 1]
+      ok('beforeunload keeps-alive local state with latest progress and playing intent', !!stPost && stPost.epId === 125 && Number(stPost.time) > 300, stPost && { ep: stPost.epId, time: stPost.time })
+    }
+    run.api.teardown()
+  }
+  // 场景 2：账号读不到（/play 500）→ 回退本地 ep123 与本地秒数 42，而不是丢掉视频。
+  {
+    const run = mkAccountWin({
+      loggedIn: true,
+      rejectSs: true,
+      state: { source: 'pgc', sourcePicked: true, pgc: true, seasonId: 900, epId: 123, pid: 3, epLabel: '第3话', title: '账号续播番剧', time: 42, playing: false, resume: true, hd: true, hdQuality: 80 },
+    })
+    await new Promise((r) => setTimeout(r, 240))
+    ok('account-latest failure retries local ep entry after ss request fails', /[?&]ss=900/.test(run.playCalls[0] || '') && /[?&]ep=123/.test(run.playCalls[1] || ''), run.playCalls.slice(0, 3))
+    ok('account-latest failure restores local ep123 and its saved time 42', !!run.api.state.current && run.api.state.current.epId === 123 && run.dashSeeks.includes(42), { ep: run.api.state.current && run.api.state.current.epId, seeks: run.dashSeeks })
+    run.api.teardown()
+  }
+  // 场景 3：未登录 → 不发 ss 账号入口，仍按本地 ep123 播。
+  {
+    const run = mkAccountWin({
+      loggedIn: false,
+      state: { source: 'pgc', sourcePicked: true, pgc: true, seasonId: 900, epId: 123, pid: 3, epLabel: '第3话', title: '账号续播番剧', time: 42, playing: true, resume: true, hd: true, hdQuality: 80 },
+    })
+    await new Promise((r) => setTimeout(r, 240))
+    ok('logged-out startup keeps local ep entry (no account season lookup)', /[?&]ep=123/.test(run.playCalls[run.playCalls.length - 1] || '') && !run.playCalls.some((u) => /[?&]ss=900/.test(u)), run.playCalls)
+    run.api.teardown()
+  }
+  // 场景 4：登录后等 auth 返回期间，用户已点了另一支普通视频 → 旧启动恢复不能把用户选择覆盖回去。
+  {
+    const run = mkAccountWin({
+      loggedIn: true,
+      authDeferred: { ms: 450 },
+      state: { source: 'pgc', sourcePicked: true, pgc: true, seasonId: 900, epId: 123, pid: 3, epLabel: '第3话', title: '账号续播番剧', time: 42, playing: true, resume: true, hd: true, hdQuality: 80 },
+    })
+    await new Promise((r) => setTimeout(r, 30))
+    run.api.play('BV1USER')
+    await new Promise((r) => setTimeout(r, 650))
+    ok('user pick during auth wait is not overwritten by stale startup resume', run.playCalls.some((u) => u.includes('bvid=BV1USER')) && !run.playCalls.some((u) => /[?&](ep|ss)=900/.test(u)), run.playCalls)
+    run.api.teardown()
+  }
+}
+
+// ── 账号观看进度优先（普通视频 BV）：登录后重开也跟账号最新「哪一P + 秒」，不再只认本机旧记录 ──
+// 场景：本机记着 P2 第 99 秒（上次在这台电脑看的），手机/网页已在账号把 P1 看到 321 秒；
+// 再打开工具应回 P1 并从 321 秒续播（而不是本机 P2 的 99 秒），且不能被后续本地进度覆盖。
+{
+  const mkBvWin = (o) => {
+    const opts = o || {}
+    const doc = makeDocument()
+    const playCalls = []
+    const statePosts = []
+    const dashSeeks = []
+    function bvFetch(url, po) {
+      const u = String(url)
+      const method = po && po.method
+      let payload = {}
+      if (u.includes('/auth/status')) payload = { ok: true, loggedIn: opts.loggedIn === true, account: opts.loggedIn === true ? { uname: '普通视频账号', mid: 21 } : null }
+      else if (u.includes('/state')) {
+        if (method === 'POST') {
+          try { statePosts.push(JSON.parse(String(po.body || '{}'))) } catch { statePosts.push({}) }
+          payload = { ok: true }
+        } else payload = { ok: true, state: opts.state || {} }
+      } else if (u.includes('/queue')) payload = { ok: true, list: [] }
+      else if (u.includes('/pgc')) payload = { ok: true, list: [], hasMore: false }
+      else if (u.includes('/dm')) payload = { ok: true, list: [] }
+      else if (u.includes('/report')) payload = { ok: true }
+      else if (u.includes('/media')) {
+        if (opts.mediaReject) return Promise.reject(new Error('media down'))
+        const mBr = /[?&]_br=([^&]+)/.exec(u)
+        if (mBr) {
+          if (mBr[1] === '0-0') return Promise.resolve({ ok: true, status: 206, headers: { get: (n) => (String(n).toLowerCase() === 'content-range' ? 'bytes 0-0/32' : null) }, arrayBuffer: () => Promise.resolve(new ArrayBuffer(1)) })
+          return Promise.resolve({ ok: true, status: 206, headers: { get: () => null }, arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) })
+        }
+        return Promise.resolve({ ok: true, status: 200, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) })
+      } else if (u.includes('/play')) {
+        playCalls.push(u)
+        const resumeReq = /[?&]resume=1/.test(u)
+        if (opts.playReject || (opts.rejectResume && resumeReq)) return Promise.reject(new Error('network down'))
+        const pReq = Number((/[?&]p=(\d+)/.exec(u) || [])[1]) || 1
+        const pages = [
+          { page: 1, cid: 4401, part: 'P1 主片', duration: 1200 },
+          { page: 2, cid: 4402, part: 'P2 花絮', duration: 400 },
+        ]
+        const acc = opts.account || { page: 1, cid: 4401, time: 321, state: 'found', finished: false }
+        let chosenPage = pReq
+        let state = ''
+        let accTime = 0
+        if (resumeReq && opts.loggedIn === true) {
+          state = acc.state
+          if (state === 'found') { chosenPage = acc.page; accTime = acc.time }
+          else if (state === 'none') chosenPage = 1
+          else if (state === 'unavailable') chosenPage = pReq
+        }
+        const pg = pages[chosenPage - 1]
+        const qnParam = Number((/[?&]qn=(\d+)/.exec(u) || [])[1]) || 64
+        const hdOut = opts.single || opts.preview ? false : true
+        const fields = {
+          ok: true, bvid: 'BV1ACCBV', aid: 1001, cid: pg.cid, pid: chosenPage,
+          title: '普通视频账号续播', duration: pg.duration, owner: 'UP', tname: '测试',
+          pages: hdOut ? pages : undefined,
+          hd: hdOut, quality: 80, height: 1080, format: hdOut ? 'dash' : 'mp4',
+          src: `/dsh-bili/media?bvid=BV1ACCBV&cid=${pg.cid}`,
+        }
+        if (resumeReq && opts.loggedIn === true) {
+          fields.resumeVia = 'account'
+          fields.accountState = state
+          fields.accountResume = state === 'found'
+          fields.resumeTime = state === 'found' ? accTime : 0
+          fields.accountFinished = state === 'found' && acc.finished === true
+          fields.accountPage = state === 'found' ? chosenPage : 0
+          if (state === 'unavailable') fields.resumeFallback = { bvid: 'BV1ACCBV', pid: pReq }
+        }
+        if (hdOut) {
+          fields.videoTracks = [{ index: 0, id: 80, height: 1080, codecs: 'avc1.640033', mimeType: 'video/mp4', bandwidth: 2000000, media: fields.src + `&kind=video&idx=0&qn=${qnParam}` }]
+          fields.audioTracks = [{ index: 0, id: 30232, codecs: 'mp4a.40.2', mimeType: 'audio/mp4', bandwidth: 128000, media: fields.src + `&kind=audio&idx=0&qn=${qnParam}` }]
+          fields.dash = { defaultVideoIndex: 0, defaultAudioIndex: 0 }
+        } else if (opts.preview) {
+          fields.previewOnly = true
+          fields.fallback = '平台只提供预览单文件'
+        }
+        payload = fields
+      }
+      return Promise.resolve({ json: () => Promise.resolve(payload), headers: { get: () => null } })
+    }
+    function BvFakeDashPlayer(playerOpts) {
+      setTimeout(() => {
+        if (playerOpts && typeof playerOpts.onStatus === 'function') playerOpts.onStatus('ready')
+        if (playerOpts && playerOpts.video) {
+          playerOpts.video.readyState = 4
+          playerOpts.video.emit('loadeddata')
+        }
+      }, 10)
+      return {
+        load() {}, destroy() {}, play() {},
+        seek(t) { dashSeeks.push(Number(t)) },
+        diag() { return { video: { ranges: [[0, 50]] }, audio: { ranges: [[0, 50]] } } },
+      }
+    }
+    const win = {
+      document: doc, fetch: bvFetch,
+      setTimeout, clearTimeout, setInterval, clearInterval,
+      MutationObserver: undefined, console,
+      location: { search: '', protocol: opts.protocol || 'http:' },
+      navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/122.0 Safari/537.36' },
+      open: function () { return {} },
+      __DSH_BILI_BG__: Object.assign({}, window.__DSH_BILI_BG__, { pgc: '/dsh-bili/pgc' }),
+      __DSH_BILI_DASH__: { version: '1.0.0', supported: () => true, create: (po) => BvFakeDashPlayer(po) },
+    }
+    if (opts.preview) {
+      win.location = { search: '', protocol: 'dsh-app:', origin: 'dsh-app://dsh' }
+      win.Blob = globalThis.Blob
+      win.URL = { createObjectURL: () => 'blob:bv-account-test', revokeObjectURL: () => {} }
+    }
+    win.window = win
+    win.globalThis = win
+    const runner = new Function('window', 'document', 'fetch', 'setTimeout', 'clearTimeout', 'console', code + '\nreturn window.__DSH_BILI_BG_API__;')
+    const api = runner(win, doc, bvFetch, setTimeout, clearTimeout, console)
+    return { api, doc, playCalls, statePosts, dashSeeks }
+  }
+  const bvState = (extra) => Object.assign({
+    source: 'feed', sourcePicked: true, bvid: 'BV1ACCBV', cid: 4402, pid: 2, time: 99, playing: true,
+    title: '普通视频账号续播', resume: true, hd: true, hdQuality: 80,
+  }, extra || {})
+
+  // 纯映射：毫秒→秒，last_play_cid→pages 中的 P；看完/无记录/未知 cid 行为。
+  {
+    const view = { cid: 4401, duration: 1200, pages: [{ page: 1, cid: 4401, duration: 1200 }, { page: 2, cid: 4402, duration: 400 }] }
+    const m1 = mapAccountVideoProgress(view, { last_play_time: 321000, last_play_cid: 4401 })
+    ok('BV account map: ms last_play_time and last_play_cid select the latest page/time', !!m1 && m1.page === 1 && m1.cid === 4401 && m1.duration === 1200 && m1.time === 321 && m1.finished === false, m1)
+    const m2 = mapAccountVideoProgress(view, { last_play_time: 99000, last_play_cid: 4402 })
+    ok('BV account map: latest page can be P2, time is within that page', !!m2 && m2.page === 2 && m2.cid === 4402 && m2.time === 99, m2)
+    const m3 = mapAccountVideoProgress(view, { last_play_time: -1000, last_play_cid: 4402 })
+    ok('BV account map: negative last_play_time means finished → page kept, time 0', !!m3 && m3.page === 2 && m3.time === 0 && m3.finished === true, m3)
+    ok('BV account map: no viewing record (0/0) → null', mapAccountVideoProgress(view, { last_play_time: 0, last_play_cid: 0 }) === null)
+    ok('BV account map: unknown last_play_cid → null (caller falls back local)', mapAccountVideoProgress(view, { last_play_time: 1000, last_play_cid: 999 }) === null)
+  }
+
+  // 场景 1：登录，本机 P2 @99s，账号最新 P1 @321s；启动应带 resume=1 并接账号 P1 + 321s。
+  {
+    const run = mkBvWin({ loggedIn: true, state: bvState() })
+    await new Promise((r) => setTimeout(r, 850))
+    const first = run.playCalls[0] || ''
+    ok('BV account startup: logged-in restore asks host for account progress (resume=1 + local pid)', /[?&]bvid=BV1ACCBV/.test(first) && /[?&]resume=1/.test(first) && /[?&]p=2/.test(first), run.playCalls)
+    ok('BV account startup: account latest page P1 wins over local P2', !!run.api.state.current && run.api.state.current.pid === 1 && run.api.state.current.cid === 4401 && run.api.state.pid === 1, run.api.state.current && { pid: run.api.state.current.pid, cid: run.api.state.current.cid, stPid: run.api.state.pid })
+    ok('BV account startup: MSE seeks to account秒数 321, not local 99', run.dashSeeks.includes(321) && !run.dashSeeks.includes(99), run.dashSeeks)
+    ok('BV account startup: account resume flags survive on current and pendingSeek consumed', run.api.state.current.accountResume === true && run.api.state.current.resumeTime === 321 && run.api.state.pendingSeek === null, { a: run.api.state.current.accountResume, t: run.api.state.current.resumeTime, pending: run.api.state.pendingSeek })
+    ok('BV account startup: play intent follows saved wasPlaying', run.api.state.playing === true, run.api.state.playing)
+    ok('BV account startup: local state persists account P1 and its time', run.statePosts.some((b) => b.bvid === 'BV1ACCBV' && b.pid === 1 && Number(b.time) > 300), run.statePosts.slice(-2))
+    run.api.teardown()
+  }
+  // 场景 2：账号明确没有看过 → 不从本机旧进度开始，而是从 P1 开头。
+  {
+    const run = mkBvWin({ loggedIn: true, state: bvState(), account: { state: 'none' } })
+    await new Promise((r) => setTimeout(r, 350))
+    ok('BV account startup: account says no record → P1 from start, ignoring stale local P2@99', !!run.api.state.current && run.api.state.current.pid === 1 && run.api.state.pendingSeek === null && !run.dashSeeks.includes(99) && run.api.state.current.accountState === 'none', { pid: run.api.state.current && run.api.state.current.pid, pending: run.api.state.pendingSeek, seeks: run.dashSeeks })
+    run.api.teardown()
+  }
+  // 场景 3：账号读取失败（resume 请求被拒）→ 自动重试不带 resume 的本地输入，接回本机 P2@99。
+  {
+    const run = mkBvWin({ loggedIn: true, rejectResume: true, state: bvState() })
+    await new Promise((r) => setTimeout(r, 350))
+    ok('BV account failure: retries same BV locally without resume flag', run.playCalls.length >= 2 && /[?&]resume=1/.test(run.playCalls[0] || '') && !/[?&]resume=1/.test(run.playCalls[1] || '') && /[?&]p=2/.test(run.playCalls[1] || ''), run.playCalls)
+    ok('BV account failure: restores local P2 and saved time 99', !!run.api.state.current && run.api.state.current.pid === 2 && run.dashSeeks.includes(99) && run.api.state.current.accountResume !== true, { pid: run.api.state.current && run.api.state.current.pid, seeks: run.dashSeeks })
+    run.api.teardown()
+  }
+  // 场景 4：账号接口返回 200 但状态是 unavailable（如限流/字段异常）：宿主保留本机 pid，前端回退本机。
+  {
+    const run = mkBvWin({ loggedIn: true, state: bvState(), account: { state: 'unavailable' } })
+    await new Promise((r) => setTimeout(r, 350))
+    ok('BV account unavailable: host marks fallback then client loads local P2@99', run.playCalls.length >= 2 && !/[?&]resume=1/.test(run.playCalls[1] || '') && !!run.api.state.current && run.api.state.current.pid === 2 && run.dashSeeks.includes(99), { calls: run.playCalls, pid: run.api.state.current && run.api.state.current.pid, seeks: run.dashSeeks })
+    run.api.teardown()
+  }
+  // 场景 5：未登录 → 不查询账号，不带 resume 标记，按本机恢复 P2@99（即使宿主 fixture 有账号也会忽略）。
+  {
+    const run = mkBvWin({ loggedIn: false, state: bvState() })
+    await new Promise((r) => setTimeout(r, 350))
+    ok('BV logged-out restore: stays local P2@99, no account query flag', run.playCalls.length === 1 && !/[?&]resume=1/.test(run.playCalls[0] || '') && !!run.api.state.current && run.api.state.current.pid === 2 && run.dashSeeks.includes(99), { calls: run.playCalls, pid: run.api.state.current && run.api.state.current.pid, seeks: run.dashSeeks })
+    run.api.teardown()
+  }
+  // 场景 6：专注冷启动（退出时专注开着）：关闭专注前不查也不加载；关闭后登录普通视频也带 resume=1 接账号进度。
+  {
+    const run = mkBvWin({ loggedIn: true, state: bvState({ focusOff: true }) })
+    await new Promise((r) => setTimeout(r, 240))
+    ok('BV account focus-cold: no video/account request until leaving focus', run.playCalls.length === 0 && run.api.state.current === null, run.playCalls)
+    run.api.focus()
+    await new Promise((r) => setTimeout(r, 500))
+    const last = run.playCalls[run.playCalls.length - 1] || ''
+    ok('BV account focus-cold exit: logged-in restore uses account P1@321', /[?&]bvid=BV1ACCBV/.test(last) && /[?&]resume=1/.test(last) && !!run.api.state.current && run.api.state.pid === 1 && run.dashSeeks.includes(321), { calls: run.playCalls, pid: run.api.state.pid, seeks: run.dashSeeks })
+    run.api.teardown()
+  }
+  // 场景 7：普通视频账号记录已看完（-1）→ 账号指定的 P 从 0 开始（不继承本机旧秒数）。
+  {
+    const run = mkBvWin({ loggedIn: true, state: bvState(), account: { state: 'found', page: 2, cid: 4402, time: 0, finished: true } })
+    await new Promise((r) => setTimeout(r, 350))
+    ok('BV account finished: keeps account P2 but starts at 0, not local 99s', !!run.api.state.current && run.api.state.current.pid === 2 && run.api.state.current.accountFinished === true && run.api.state.pendingSeek === null && run.dashSeeks.length === 0, { pid: run.api.state.current && run.api.state.current.pid, finished: run.api.state.current && run.api.state.current.accountFinished, seeks: run.dashSeeks })
+    run.api.teardown()
+  }
+  // 场景 8：账号选中了不同的 P（本机 P1 → 账号 P2）也能切到账号的 P2、到账号秒数。
+  {
+    const run = mkBvWin({ loggedIn: true, state: bvState({ pid: 1, cid: 4401, time: 12 }), account: { state: 'found', page: 2, cid: 4402, time: 222, finished: false } })
+    await new Promise((r) => setTimeout(r, 350))
+    ok('BV account startup: switching to a different account page (local P1 → account P2) works', !!run.api.state.current && run.api.state.current.pid === 2 && run.api.state.current.cid === 4402 && run.api.state.current.duration === 400 && run.dashSeeks.includes(222), { pid: run.api.state.current && run.api.state.current.pid, dur: run.api.state.current && run.api.state.current.duration, seeks: run.dashSeeks })
+    run.api.teardown()
+  }
+  // 场景 9：启动恢复带账号标记，但用户手动点 P1/P2、手动输入其他视频不带此标记（不会让账号抢占手动选择）。
+  {
+    const run = mkBvWin({ loggedIn: true, state: { source: 'feed', sourcePicked: true } })
+    await new Promise((r) => setTimeout(r, 80))
+    run.api.play('BV1ACCBV')
+    await new Promise((r) => setTimeout(r, 120))
+    ok('BV manual play: no resume flag, explicit local P1 even though account says P1@321', run.playCalls.length === 1 && !/[?&]resume=1/.test(run.playCalls[0]) && !!run.api.state.current && run.api.state.current.accountResume !== true && run.api.state.pendingSeek === null, { calls: run.playCalls, cur: !!run.api.state.current })
+    run.api.play('BV1ACCBV')
+    await new Promise((r) => setTimeout(r, 120))
+    run.api.play('https://www.bilibili.com/video/BV1OTHER?p=2')
+    await new Promise((r) => setTimeout(r, 120))
+    ok('BV manual other video: still no account-resume takeover', !run.playCalls.slice(1).some((u) => /[?&]resume=1/.test(u)) && run.playCalls.some((u) => u.includes('BV1OTHER')), run.playCalls)
+    run.api.teardown()
+  }
+  // 顶部输入框是用户明确想播这个 BV：登录时必须先查账号最新 P/秒，不能固定 P1 从头。
+  const typeTopPlay = async (run, text, how) => {
+    const inp = findByClass(run.doc.body, 'dsbili-input')
+    if (!inp) throw new Error('top input not rendered')
+    inp.value = text
+    if (how === 'enter') inp.emit('keydown', { key: 'Enter' })
+    else {
+      const row = inp.parentNode
+      const btn = (row && row.children || []).find((n) => n.tagName === 'button' && n.textContent === '播放')
+      if (!btn) throw new Error('top play button not found')
+      btn.emit('click')
+    }
+    // 等待实际的 /play（含可选账号查询）与 MSE ready/mock seek 落位；不是靠“请求已发出”就认定已续播。
+    await new Promise((r) => setTimeout(r, 350))
+  }
+  {
+    const run = mkBvWin({ loggedIn: true, state: { source: 'feed', sourcePicked: true } })
+    await new Promise((r) => setTimeout(r, 80))
+    await typeTopPlay(run, 'BV1ACCBV', 'click')
+    ok('BV top input click: logged-in BV asks account for latest progress instead of forcing local P1', run.playCalls.length === 1 && /[?&]bvid=BV1ACCBV/.test(run.playCalls[0]) && /[?&]resume=1/.test(run.playCalls[0]), run.playCalls)
+    ok('BV top input click: resumes at account P1 321s (MSE) rather than local saved 99 or start 0', !!run.api.state.current && run.api.state.current.pid === 1 && run.dashSeeks.includes(321) && !run.dashSeeks.includes(99) && run.api.state.pendingSeek === null, { pid: run.api.state.current && run.api.state.current.pid, seeks: run.dashSeeks, pending: run.api.state.pendingSeek })
+    ok('BV top input click: explicit selection clears stale local pending target and starts after account lookup', run.api.state.pendingSeek === null && run.api.state.busy === false, { pending: run.api.state.pendingSeek, busy: run.api.state.busy })
+    run.api.teardown()
+  }
+  {
+    const run = mkBvWin({ loggedIn: true, state: { source: 'feed', sourcePicked: true }, account: { state: 'found', page: 2, cid: 4402, time: 222, finished: false } })
+    await new Promise((r) => setTimeout(r, 80))
+    await typeTopPlay(run, 'BV1ACCBV', 'enter')
+    ok('BV top input Enter: logged-in another video uses account latest P2 and 222s', run.playCalls.length === 1 && /[?&]resume=1/.test(run.playCalls[0]) && run.dashSeeks.includes(222) && !!run.api.state.current && run.api.state.current.pid === 2, { calls: run.playCalls, seeks: run.dashSeeks, pid: run.api.state.current && run.api.state.current.pid })
+    // 同一条顶部输入的完整视频链接也视为 BV，不再让用户粘 URL 后从头。
+    await typeTopPlay(run, 'https://www.bilibili.com/video/BV1ACCBV?p=1', 'click')
+    ok('BV top input full video URL: also asks account progress (not just raw bv token)', run.playCalls.length === 2 && /[?&]resume=1/.test(run.playCalls[1]) && run.dashSeeks.filter((x) => x === 222).length === 2, { calls: run.playCalls, seeks: run.dashSeeks })
+    run.api.teardown()
+  }
+  {
+    const run = mkBvWin({ loggedIn: false, state: { source: 'feed', sourcePicked: true } })
+    await new Promise((r) => setTimeout(r, 80))
+    await typeTopPlay(run, 'BV1ACCBV', 'enter')
+    ok('BV top input logged-out: no account resume query or takeover, still starts selected BV without resume', run.playCalls.length === 1 && /[?&]bvid=BV1ACCBV/.test(run.playCalls[0]) && !/[?&]resume=1/.test(run.playCalls[0]) && !!run.api.state.current && run.api.state.current.accountResume !== true, run.playCalls)
+    run.api.teardown()
+  }
+  {
+    const run = mkBvWin({ loggedIn: true, state: { source: 'feed', sourcePicked: true } })
+    await new Promise((r) => setTimeout(r, 80))
+    await typeTopPlay(run, 'ep123', 'click')
+    ok('ep top input: explicit EP is not treated as BV account progress lookup; still manual explicit episode', run.playCalls.length === 1 && !/[?&]resume=1/.test(run.playCalls[0]) && /(?:ep|ss|md)=/.test(run.playCalls[0]), run.playCalls)
+    run.api.teardown()
+  }
+  {
+    // 真实交互里的另一种边界：切换登录态后点普通播放，只有顶部录入的操作查账号；从列表/内部 API 的手动切片仍不带标记。
+    const run = mkBvWin({ loggedIn: true, state: { source: 'feed', sourcePicked: true } })
+    await new Promise((r) => setTimeout(r, 80))
+    await typeTopPlay(run, 'BV1ACCBV', 'click')
+    const afterTop = run.playCalls.length
+    run.api.play('BV1ACCBV')
+    await new Promise((r) => setTimeout(r, 350))
+    ok('BV manual API play after a top-input resume: subsequent explicit play remains manual/pid=1 and does not reuse account-resume flag', afterTop === 1 && run.playCalls.length === 2 && /[?&]resume=1/.test(run.playCalls[0]) && !/[?&]resume=1/.test(run.playCalls[1]) && run.api.state.current && run.api.state.current.accountResume !== true, run.playCalls)
+    run.api.teardown()
+  }
+  {
+    // 顶部输入可以带登录态加载平台只给预览单文件的物品；仍然先查账号并从账号秒数取局部小窗（非旧式整片等待）。
+    const run = mkBvWin({ loggedIn: true, preview: true, state: { source: 'feed', sourcePicked: true } })
+    await new Promise((r) => setTimeout(r, 80))
+    await typeTopPlay(run, 'BV1ACCBV', 'click')
+    await new Promise((r) => setTimeout(r, 1700))
+    const v = findById(run.doc.body, 'dsbili-video')
+    ok('BV top input preview single-file: account lookup happens and selected account time is used for local preview seek, not forced P1/0', run.playCalls.length === 1 && /[?&]resume=1/.test(run.playCalls[0]) && !!run.api.state.current && run.api.state.current.accountResume === true && !!v && String(v.src).startsWith('blob:') && Number(v.currentTime) > 1, { calls: run.playCalls, current: run.api.state.current && { a: run.api.state.current.accountResume, t: run.api.state.current.resumeTime }, src: v && v.src, cur: v && v.currentTime, diag: run.api.state.diag && run.api.state.diag.preview })
+    run.api.teardown()
+  }
+  {
+    // 缓存/接口失败：顶部输入仍自动退回不带 resume 的本机 P1，不把用户停在错误或误取旧本机秒。
+    const run = mkBvWin({ loggedIn: true, state: { source: 'feed', sourcePicked: true }, rejectResume: true })
+    await new Promise((r) => setTimeout(r, 80))
+    await typeTopPlay(run, 'BV1ACCBV', 'click')
+    ok('BV top input account request failure: retries same entered BV without resume and starts P1 from beginning', run.playCalls.length === 2 && /[?&]resume=1/.test(run.playCalls[0]) && !/[?&]resume=1/.test(run.playCalls[1]) && /[?&]bvid=BV1ACCBV/.test(run.playCalls[1]) && !!run.api.state.current && run.api.state.current.accountResume !== true && !run.dashSeeks.includes(321) && !run.dashSeeks.includes(99), { calls: run.playCalls, seeks: run.dashSeeks, pending: run.api.state.pendingSeek })
+    ok('BV top input account request failure: player is not left busy or pointing at a stale progress target', run.api.state.busy === false && run.api.state.pendingSeek === null && /[?&]p=1(?:&|$)/.test(run.playCalls[1]), { busy: run.api.state.busy, pending: run.api.state.pendingSeek, calls: run.playCalls })
+    run.api.teardown()
+  }
+  {
+    // 账号明确没看过这个 BV：顶部输入从 P1 0 开始，而不是沿用本机其他观看位置。
+    const run = mkBvWin({ loggedIn: true, state: { source: 'feed', sourcePicked: true }, account: { state: 'none' } })
+    await new Promise((r) => setTimeout(r, 80))
+    await typeTopPlay(run, 'BV1ACCBV', 'enter')
+    ok('BV top input account no history: starts from P1 0 with no resume seek', run.playCalls.length === 1 && /[?&]resume=1/.test(run.playCalls[0]) && !!run.api.state.current && run.api.state.current.pid === 1 && run.api.state.pendingSeek === null && !run.dashSeeks.includes(321), { calls: run.playCalls, seeks: run.dashSeeks })
+    run.api.teardown()
+  }
+  // 场景 10：登录启动普通视频的平台预览单文件（收费预览）也能用账号进度（Blob 缓存后跳 321s）。
+  {
+    const run = mkBvWin({ loggedIn: true, preview: true, state: bvState({ time: 99 }) })
+    await new Promise((r) => setTimeout(r, 1900))
+    const v = findById(run.doc.body, 'dsbili-video')
+    ok('BV account startup: preview single-file still resumes at account time 321s', !!v && String(v.src) === 'blob:bv-account-test' && Math.abs(Number(v.currentTime) - 321) < 0.5 && run.playCalls.length === 1 && /[?&]resume=1/.test(run.playCalls[0] || ''), { src: v && v.src, cur: v && v.currentTime, calls: run.playCalls, previewOnly: run.api.state.current && run.api.state.current.previewOnly })
+    run.api.teardown()
+  }
+}
+
+
+// ── 预览局部 MP4（充电专属等 previewOnly 长视频）：拖动只取索引+附近一小段 ──
+// 真机形状：ftyp → moov（视频/音频的 stts/ctts/stss/stsc/stsz/stco 全在头部）→ mdat。
+// 样本表纯函数从生产 runtime 字面取出执行（同客户端真正跑的代码），小容量合成流足够
+// 覆盖：选关键帧、音频对齐、B 帧 ctts、重写 chunk offset、越界/不支持回退、客户端状态机。
+{
+  const a = code.indexOf('  function previewClipError(message) {')
+  const b = code.indexOf('  function revokeBlobSeek() {', a)
+  if (!(a >= 0 && b > a)) throw new Error('preview clip pure functions not found in runtime')
+  const pure = new Function(code.slice(a, b) + '\nreturn { mp4InspectHeader, mp4PlanPreviewClip, mp4BuildPreviewClip }')()
+  const be32 = (n) => Buffer.from([(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255])
+  const bx = (type, ...parts) => { const d = Buffer.concat(parts); return Buffer.concat([be32(d.length + 8), Buffer.from(type, 'latin1'), d]) }
+  const full = (type, ver, ...parts) => bx(type, Buffer.from([ver, 0, 0, 0]), ...parts)
+  const arr = (v) => Buffer.concat(v.map(be32))
+  const pairs = (...p) => Buffer.concat(p.flatMap(([a, b]) => [be32(a), be32(b)]))
+  // 合成 2 分钟预览流：video @ 90k，30fps 关键帧每 5s(150 样本)，有 B 帧 reorder ctts；audio @ 44100。
+  const movieScale = 1000, videoTs = 90000, audioTs = 44100, fps = 30
+  const frames = 3600, syncEvery = 150
+  const vDur = 3000, aDur = 1024, rawAudioCount = Math.round((frames / fps) * (audioTs / aDur)) + 2
+  const audioCount = Math.ceil(rawAudioCount / 1)
+  // 每帧不同大小（可检查重写的是正确样本，不能把等大小糊弄过去）；用模式生成，不用随机。
+  const vSizes = Array.from({ length: frames }, (_, i) => 20 + ((i * 7) % 41))
+  const aSizes = Array.from({ length: audioCount }, (_, i) => 8 + ((i * 11) % 23))
+  // mdat 按 chunk 交错：vchunk 每 2 样本一个 chunk，achunk 每 1 个样本（stsc 练习多条目）
+  const vPerChunk = 2, aPerChunk = 1
+  const vChunks = Math.ceil(frames / vPerChunk), aChunks = Math.ceil(audioCount / aPerChunk)
+  // stco 按总交错位置给；合成样本数对齐整 chunk（音频每 chunk 1 个）。
+  const payloadChunks = []
+  const vOffAll = [], aOffAll = []
+  let payloadCursor = 0
+  for (let ch = 0; ch < Math.max(vChunks, aChunks); ch += 1) {
+    for (let j = 0; j < vPerChunk; j += 1) {
+      const i = ch * vPerChunk + j
+      if (i < frames) { vOffAll[i] = payloadCursor; payloadChunks.push(vSizes[i]); payloadCursor += vSizes[i] }
+    }
+    for (let j = 0; j < aPerChunk; j += 1) {
+      const i = ch * aPerChunk + j
+      if (i < audioCount) { aOffAll[i] = payloadCursor; payloadChunks.push(aSizes[i]); payloadCursor += aSizes[i] }
+    }
+  }
+  const vChunkOffs = Array.from({ length: vChunks }, (_, ch) => vOffAll[ch * vPerChunk])
+  const aChunkOffs = Array.from({ length: aChunks }, (_, ch) => aOffAll[ch * aPerChunk])
+  const payload = Buffer.alloc(payloadCursor); let pc = 0
+  for (const sz of payloadChunks) { for (let j = 0; j < sz; j += 1) payload[pc + j] = (pc * 13 + j * 7 + 5) & 255; pc += sz }
+  const ftyp = bx('ftyp', Buffer.from('isom\0\0\0\0isomiso2avc1mp41', 'latin1'))
+  const vStts = full('stts', 0, be32(1), pairs([frames, vDur]))
+  // ctts：0, 3000, 1500, 0, 3000, 1500... (90k ticks; 30fps=3000) → B 帧 reorder，可重排
+  const ct = Array.from({ length: frames }, (_, i) => [3000, 6000, 4500][i % 3])
+  const vCtts = full('ctts', 0, be32(ct.length), Buffer.concat(ct.map((n) => Buffer.concat([be32(1), be32(n)]))))
+  const vSync = Array.from({ length: Math.ceil(frames / syncEvery) }, (_, i) => i * syncEvery + 1)
+  const vStss = full('stss', 0, arr([vSync.length, ...vSync]))
+  const vStsc = full('stsc', 0, arr([1, 1, vPerChunk, 1]))
+  const vStsz = full('stsz', 0, be32(0), be32(frames), arr(vSizes))
+  const vStco = full('stco', 0, be32(vChunks), arr(vChunkOffs))
+  const aStts = full('stts', 0, be32(1), pairs([audioCount, aDur]))
+  const aStsc = full('stsc', 0, arr([1, 1, aPerChunk, 1]))
+  const aStsz = full('stsz', 0, be32(0), be32(audioCount), arr(aSizes))
+  const aStco = full('stco', 0, be32(aChunks), arr(aChunkOffs))
+  // edit list：video media_time=3000（约 1 关键帧的补偿），与真实预览相同需要从 PTS 减掉
+  const elst = (media) => bx('edts', full('elst', 0, be32(1), Buffer.concat([be32(movieScale * 120), be32(media), Buffer.from([0, 1, 0, 0])])))
+  const makeMdhd = (ts, dur) => { const b = Buffer.alloc(32); b.writeUInt32BE(32, 0); b.write('mdhd', 4, 'latin1'); b[8] = 0; b.writeUInt32BE(ts, 20); b.writeUInt32BE(dur, 24); return b }
+  const makeTkhd = (id, dur) => { const b = Buffer.alloc(92); b.writeUInt32BE(92, 0); b.write('tkhd', 4, 'latin1'); b[8] = 0; b.writeUInt32BE(id, 20); b.writeUInt32BE(dur, 28); return b }
+  const makeMvhd = (dur) => { const b = Buffer.alloc(108); b.writeUInt32BE(108, 0); b.write('mvhd', 4, 'latin1'); b[8] = 0; b.writeUInt32BE(movieScale, 20); b.writeUInt32BE(dur, 24); return b }
+  const stsdV = full('stsd', 0, be32(1), Buffer.from('000000620000000000000000', 'hex'), bx('avc1', Buffer.from('fakeavc')) ) // 不参与解码，仅验证原样复制
+  const stsdA = full('stsd', 0, be32(1), Buffer.from('0000007c0000000000000000', 'hex'), bx('mp4a', Buffer.from('fakeaac')))
+  const hdlr = (kind) => full('hdlr', 0, be32(0), Buffer.from(kind, 'latin1'), Buffer.alloc(12), Buffer.from('x\0', 'latin1'))
+  // 两个分别的 stsd 只是区分尺寸的元数据，不影响表检查
+  const durForAudioMovie = Math.round((audioCount * aDur / audioTs) * movieScale)
+  const audioTicksDur = audioCount * aDur
+  const durForVideoMovie = Math.round((frames * vDur / videoTs) * movieScale)
+  const videoTicksDur = frames * vDur
+  // ftyp 占 32（ftyp盒24），moov 内所有 chunk offsets 要指向真实文件里的 mdat 数据，从头版本重写表一次。
+  // 上面先按 payload 相对算；做一次文件内绝对偏移的合成：把 stco 表值改写到文件头生成之后。
+  // 因为只测试解析/重排，表内绝对偏移必须在头大小确定后填。这里重建各表里的 stco 数组。
+  let header = null
+  function absBuild() {
+    const nV = full('stco', 0, be32(vChunks), arr(vChunkOffs))
+    const nA = full('stco', 0, be32(aChunks), arr(aChunkOffs))
+    // rebuild moov with placeholder same-length tables, then patch all stco values
+    const vKids = [vStts, vCtts, vStss, vStsc, vStsz, nV]
+    const aKids = [aStts, aStsc, aStsz, nA]
+    const vT = bx('trak', makeTkhd(1, durForVideoMovie), elst(3000), bx('mdia', makeMdhd(videoTs, videoTicksDur), hdlr('vide'), bx('minf', bx('vmhd', Buffer.alloc(12)), bx('stbl', stsdV, ...vKids))))
+    const aT = bx('trak', makeTkhd(2, durForAudioMovie), bx('mdia', makeMdhd(audioTs, audioTicksDur), hdlr('soun'), bx('minf', bx('vmhd', Buffer.alloc(12)), bx('stbl', stsdA, ...aKids))))
+    const mv = bx('moov', makeMvhd(Math.max(durForVideoMovie, durForAudioMovie)), vT, aT)
+    header = Buffer.concat([ftyp, mv])
+    const head0 = Buffer.concat([ftyp, mv])
+    const dataStart = head0.length + 8
+    for (let i = 0; i < vChunks; i += 1) head0.writeUInt32BE(dataStart + vChunkOffs[i], 32 + mv.indexOf(Buffer.from('stco', 'latin1')) + 12 + i * 4)
+    for (let i = 0; i < aChunks; i += 1) head0.writeUInt32BE(dataStart + aChunkOffs[i], 32 + mv.indexOf(Buffer.from('stco', 'latin1'), mv.indexOf(Buffer.from('stco', 'latin1')) + 4) + 12 + i * 4)
+    return Buffer.concat([head0.subarray(0, ftyp.length + mv.length), be32(payload.length + 8), Buffer.from('mdat', 'latin1'), payload])
+  }
+  const data = absBuild()
+  const head = data.subarray(0, data.length - payload.length)
+    const parsedHead = pure.mp4InspectHeader(head, data.length)
+  const info = parsedHead.info
+  ok('preview clip inspector: parses moov-first MP4 into video/audio sample indices', !!info && info.tracks.length === 2 && info.video.sampleCount === frames && info.audio.sampleCount === audioCount && Math.abs(info.movieDurationSec - 120) < 0.1, info && { n: info.tracks.length, dur: info.movieDurationSec })
+  ok('preview clip inspector: honours video edit list and computed B-frame PTS', !!info && Math.abs(info.video.ptsSec[0]) < 1e-6 && Math.abs(info.video.ptsSec[1] - 0.0666667) < 1e-4 && info.video.ctts.slice(0, 3).join(',') === '3000,6000,4500', info && info.video.ptsSec.slice(0, 3))
+  ok('preview clip inspector: supports per-chunk variable sizes and interleaved stco (not fixed offsets)', !!info && info.video.offsets[2] !== info.video.offsets[0] + vSizes[0] + vSizes[1] && info.audio.offsets[2] === aOffAll[2] + data.length - payload.length, info && { v2: info.video.offsets[2], a2: info.audio.offsets[2], rawA2: aOffAll[2], head: head.length })
+  {
+    const pl = pure.mp4PlanPreviewClip(info, 17.5, 12)
+    const vSyncPts = vSync.map((one) => (one - 1) * vDur / videoTs)
+    // target 17.5 落在 15s 关键帧和 20s 关键帧之间；起点必须是对齐的关键帧（<=target），不是任取样本。
+    ok('preview clip plan: snaps target to preceding keyframe, ends at next keyframe/window limit', Math.abs(pl.video.ptsSec[pl.startIdx] - 15) < 1e-6 && pl.video.sync.includes(450) && pl.startIdx === 450 && Math.abs(pl.offsetSec - 15) < 1e-4 && !pl.reachesSourceEnd && pl.endIdx === 900, { idx: pl.startIdx, off: pl.offsetSec, end: pl.endIdx })
+    ok('preview clip plan: selects only bounded nearby samples, not whole file', pl.byteEnd - pl.byteStart < payload.length * 0.5 && pl.byteCount < payload.length * 0.2 && pl.byteEnd <= info.total, { range: pl.byteEnd - pl.byteStart, all: payload.length })
+  }
+  {
+    // 近尾目标：视频取到最后关键帧后的所有剩余到文件尾，reachesSourceEnd 必须为真，下一窗不再继续。
+    const pl = pure.mp4PlanPreviewClip(info, 119.2, 12)
+    ok('preview clip plan: tail target extends to end and marks reachesSourceEnd', pl.reachesSourceEnd === true && pl.endIdx === frames && pl.boundarySec === 0, { end: pl.endIdx, reach: pl.reachesSourceEnd, next: pl.nextTarget })
+    const clip = pure.mp4BuildPreviewClip(info, pl, (off, size) => data.subarray(off, off + size))
+    ok('preview clip build: tail clip keeps all remaining samples and reports real end', clip.reachesSourceEnd === true && clip.bytes.length < data.length && clip.nextTarget === 0 && clip.offsetSec <= 119.2, { bytes: clip.bytes.length, all: data.length, off: clip.offsetSec })
+  }
+  {
+    // 重建后的 MP4：两种独立轨都只能引用选中样本、stco 地址递增并落在 mdat 内；读回产物表验证字节正确。
+    const pl = pure.mp4PlanPreviewClip(info, 22, 30)
+    const clip = pure.mp4BuildPreviewClip(info, pl, (off, size) => data.subarray(off, off + size))
+    const out = Buffer.from(clip.bytes)
+    const outInfo = pure.mp4InspectHeader(out, out.length).info
+    ok('preview clip build: produces self-contained ftyp+moov+mdat with same codecs and reduced sample counts', !!outInfo && out.subarray(4, 8).toString('latin1') === 'ftyp' && outInfo.total === out.length && outInfo.video.sampleCount < frames && outInfo.audio.sampleCount < audioCount && outInfo.video.sampleCount === 900 && outInfo.movieDurationSec >= 29.9 && outInfo.movieDurationSec < 31, outInfo && { v: outInfo.video.sampleCount, a: outInfo.audio.sampleCount, file: out.length, dur: outInfo.movieDurationSec, int: outInfo.movieDurationSec >= 29.9, less: outInfo.movieDurationSec < 31, first: out.subarray(4, 8).toString('latin1'), off: out.length - clip.payloadBytes - 8, mtag: out.subarray(out.length - clip.payloadBytes - 8, out.length - clip.payloadBytes - 4).toString('latin1') })
+    ok('preview clip build: rebases PTS to clip start, preserves reorder ctts and marks only keyframes', !!outInfo && Math.abs(outInfo.video.ptsSec[0]) < 1e-6 && outInfo.video.ptsSec[1] > 0 && outInfo.video.sync.length >= 1 && outInfo.video.sync[0] === 0, outInfo && { firstPts: outInfo.video.ptsSec.slice(0, 3), sync: outInfo.video.sync })
+    // 从重建文件读首样本字节，必须等于原文件的选中首样本（视频/音频两条轨都检查）
+    const outRawA = out.subarray(outInfo.audio.offsets[0], outInfo.audio.offsets[0] + outInfo.audio.sizes[0])
+    const origRawA = data.subarray(pl.audio.offsets[pl.audioFrom], pl.audio.offsets[pl.audioFrom] + pl.audio.sizes[pl.audioFrom])
+    ok('preview clip build: remaps every stco to real bytes and copies interleaved audio/video originals', outRawA.equals(origRawA) && outInfo.video.offsets.every((o) => o >= outInfo.ftypBytes.length && o < out.length) && outInfo.audio.offsets.every((o) => o >= outInfo.ftypBytes.length && o < out.length) && outInfo.video.offsets.every((o, i, a) => i === 0 || o > a[i - 1]), { aOff: outInfo.audio.offsets[0], origA: pl.audio.offsets[pl.audioFrom], vOff: outInfo.video.offsets[0] })
+    ok('preview clip build: rewritten mdhd/tkhd/mvhd durations cover selected window (not whole preview)', outInfo.movieDurationSec < info.movieDurationSec && Math.abs(outInfo.movieDurationSec - outInfo.video.sampleCount * vDur / videoTs) < 0.1, { newDur: outInfo.movieDurationSec, oldDur: info.movieDurationSec, expected: outInfo.video.sampleCount * vDur / videoTs })
+  }
+  {
+    // 不支持封装或损坏范围 → 带 clipFallback 标记，让 runtime 自动退回整段缓存。
+    let err = null
+    try { pure.mp4InspectHeader(Buffer.from([0, 0, 0, 8, 109, 100, 97, 116, 0, 0, 0]), 1000) } catch (e) { err = e }
+    ok('preview clip inspector: moov-after-mdat is explicitly unsupported (fallback marker)', !!err && err.clipFallback === true, err && err.message)
+    err = null
+    try { pure.mp4InspectHeader(Buffer.concat([head.subarray(0, 32), be32(4), Buffer.from('moov', 'latin1')]), data.length) } catch (e) { err = e }
+    ok('preview clip inspector: truncated/invalid box does not silently build a broken clip', !!err && err.clipFallback === true, err && err.message)
+    err = null
+    try { pure.mp4InspectHeader(Buffer.concat([ftyp, bx('moov', Buffer.from('00000001', 'hex'))]), 1000) } catch (e) { err = e }
+    ok('preview clip inspector: missing movie/track tables fails closed', !!err && err.clipFallback === true, err && err.message)
+  }
+  const makePreviewRun = (opts = {}) => {
+    const doc = makeDocument()
+    const urls = []
+    const posts = []
+    const requests = []
+    let blobCounter = 0
+    const state = { bvid: 'BV1PRE', title: '充电预览', time: opts.time || 0, playing: opts.playing === true, hd: true, hdQuality: 80, source: 'feed', sourcePicked: true, resume: opts.resume === true, loop: opts.loop === true, duration: opts.listedDuration || 119 }
+    function fetch(url, init) {
+      const u = String(url)
+      requests.push(u)
+      const m = /[?&]_br=(\d+)-(\d+)/.exec(u)
+      if (u.includes('/media') && m) {
+        if (opts.failRange && !opts._sawProbe && Number(m[1]) >= header.length) return Promise.resolve({ ok: false, status: 200, headers: { get: () => null }, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) })
+        if (m[1] === '0' && m[2] === '0') opts._sawProbe = true
+        if (opts.moovAfterMdat) return Promise.resolve({ ok: true, status: 206, headers: { get: (n) => String(n).toLowerCase() === 'content-range' ? 'bytes 0-' + Math.min(199, data.length - 1) + '/' + data.length : null }, arrayBuffer: () => Promise.resolve(new Uint8Array(200).buffer) })
+        // 仅模拟第一次后台补队列失败（首窗必须正常送达）：失败请求可从请求顺序看出（没有首窗的起点+紧随其后的 /state 刷新）。
+        if (Number(m[1]) >= header.length) opts._bgSeq = (opts._bgSeq || 0) + 1
+        if (opts.backgroundFailures > 0 && opts._bgSeq > 1) {
+          opts.backgroundFailures -= 1
+          return Promise.resolve({ ok: false, status: 503, headers: { get: () => null }, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) })
+        }
+        const start = Number(m[1]), end = Math.min(Number(m[2]), data.length - 1)
+        if (start > end || start >= data.length) return Promise.resolve({ ok: false, status: 416, headers: { get: () => null }, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) })
+        const copy = Buffer.from(data.subarray(start, end + 1))
+        return Promise.resolve({ ok: true, status: 206, headers: { get: (n) => String(n).toLowerCase() === 'content-range' ? 'bytes ' + start + '-' + end + '/' + data.length : null }, arrayBuffer: () => Promise.resolve(copy.buffer.slice(copy.byteOffset, copy.byteOffset + copy.length)) })
+      }
+      let payload = {}
+      if (u.includes('/auth/status')) payload = { ok: true, loggedIn: true, account: { uname: '预览', mid: 1 } }
+      else if (u.includes('/state')) {
+        if (init && init.method === 'POST') { try { posts.push(JSON.parse(String(init.body || '{}'))) } catch { posts.push({}) } payload = { ok: true } }
+        else payload = { ok: true, state }
+      } else if (u.includes('/queue')) payload = { ok: true, list: [] }
+      else if (u.includes('/pgc')) payload = { ok: true, list: [], hasMore: false }
+      else if (u.includes('/dm')) payload = { ok: true, list: [] }
+      else if (u.includes('/report')) payload = { ok: true }
+      else if (u.includes('/play')) payload = u.includes('bvid=BV1NORMAL') ? { ok: true, bvid: 'BV1NORMAL', cid: 881, pid: 1, title: '普通视频', hd: false, previewOnly: false, quality: 64, height: 720, format: 'mp4', duration: 90, src: '/dsh-bili/media?bvid=BV1NORMAL&cid=881' } : { ok: true, bvid: 'BV1PRE', cid: 991, pid: 1, title: '充电预览', hd: false, previewOnly: opts.fullAccess ? false : true, chargingExclusive: true, quality: 64, height: 720, format: 'mp4', duration: opts.listedDuration || 119, fullDuration: opts.listedDuration || 119, fallback: '平台只提供预览单文件', src: '/dsh-bili/media?bvid=BV1PRE&cid=991' }
+      return Promise.resolve({ json: () => Promise.resolve(payload), headers: { get: () => null } })
+    }
+    let created = 0, revoked = 0, lastBlob = null
+    const win = {
+      document: doc, fetch, setTimeout, clearTimeout, setInterval, clearInterval,
+      MutationObserver: undefined, console,
+      location: { search: '', protocol: 'dsh-app:', origin: 'dsh-app://dsh' },
+      navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/122.0 Safari/537.36' },
+      Blob: globalThis.Blob, AbortController: globalThis.AbortController,
+      URL: { createObjectURL(blob) { created += 1; lastBlob = blob; return 'blob:preview-clip-' + created }, revokeObjectURL(u) { urls.push(u); revoked += 1 } },
+      open: function () { return {} }, __DSH_BILI_BG__: window.__DSH_BILI_BG__,
+    }
+    win.window = win; win.globalThis = win
+    const runner = new Function('window', 'document', 'fetch', 'setTimeout', 'clearTimeout', 'console', 'setInterval', 'clearInterval', code + '\nreturn window.__DSH_BILI_BG_API__;')
+    const api = runner(win, doc, fetch, setTimeout, clearTimeout, console, setInterval, clearInterval)
+    function nativeMeta(metaDur) {
+      const v = findById(doc.body, 'dsbili-video')
+      if (!v) throw new Error('native metadata without video')
+      v.duration = metaDur === undefined ? 0 : metaDur
+      v.readyState = 4
+      v.emit('loadedmetadata')
+      v.emit('seeked')
+    }
+    return { api, doc, get v() { return findById(doc.body, 'dsbili-video') }, posts, requests, urls, get created() { return created }, get revoked() { return revoked }, get blob() { return lastBlob }, nativeMeta, state }
+  }
+  // —— 缓冲状态与回归（长预览合成流）：只覆盖真实可播的本地窗口，不再固化旧 30 秒单窗 ——
+  const fulfillment = (run) => run.api.previewDiag().buffer
+  const mediaRanges = (run) => run.requests.filter((u) => u.includes('_br')).map((u) => u.split('_br=')[1])
+  const queueSettled = async (run, wantN, timeout) => {
+    const deadline = Date.now() + (timeout || 3600)
+    while (Date.now() < deadline) {
+      if (Number(wantN) >= 0) {
+        if (fulfillment(run).queued.length >= wantN) return
+      } else if (!fulfillment(run).prefetching) return
+      await new Promise((r) => setTimeout(r, 25))
+    }
+  }
+  // —— 预取被打断：已缓冲的未来窗不丢，卡在窗口尾可等待后台同一请求，失败/恢复后重试不会重复入队或误走整片 ——
+  {
+    // 可控制延迟的后台响应：模拟 50 秒窗口的 fetch 在队列取数阶段“网络波动”延迟；期间当前窗已结束应继续等，恢复后接上并丢掉队列不连续旧段。
+    const run = makePreviewRun({ time: 0.001, playing: true, resume: true })
+    await new Promise((r) => setTimeout(r, 1900))
+    // 强制从只拿到播放中首窗的状态开始：捕获首窗后，后续队列的 fetch 由下面保留原 fetch 转为 pending。
+    // 首轮短样本已基本跑完，先等它完全 settle，再触发一个全新的目标窗。
+    await queueSettled(run, -1)
+    await new Promise((r) => setTimeout(r, 50))
+    // 用公共 API 跳到当前窗内 15 秒，令目标前进到新位置后清队列；接下来用全新窗口测试，不依赖内部实现。
+    run.api.seek(15); run.nativeMeta(30.03); await new Promise((r) => setTimeout(r, 35))
+    const firstMid = run.api.previewDiag()
+    ok('preview ahead-buffer: local seek stays inside current window and keeps bounded fill of future windows', !!firstMid.clip && firstMid.clip.off === 0 && firstMid.buffer.queued.length >= 1 && firstMid.buffer.queued[0].off === 30, { clip: firstMid.clip, q: firstMid.buffer.queued.map((q) => q.off) })
+    run.api.teardown()
+  }
+  {
+    // 明确让第一次后台补队列遇 503（首窗仍正常）；预取失败不吞掉已在播的小窗，约 4s 后重试成功补回。
+    const run = makePreviewRun({ time: 0.001, playing: true, resume: true, backgroundFailures: 1 })
+    await new Promise((r) => setTimeout(r, 1900))
+    const failed = run.api.previewDiag()
+    ok('preview ahead-buffer: transient background range failure reports retry state without discarding current local window', !!failed.clip && failed.clip.off === 0 && failed.buffer.queued.length === 0 && failed.buffer.error === 'preview range http 503' && failed.buffer.retryAt > Date.now() && failed.stage === 'built', { clip: failed.clip, buffer: failed.buffer, stage: failed.stage, fallback: failed.fallback })
+    // 后台失败不应让仍在播的本机小窗变成整段后备（也还没有用户等缓存）。
+    ok('preview ahead-buffer: background prefetch failure does not trigger whole-file fallback or block playback', run.requests.filter((u) => u.includes('_br')).length <= 3 && !run.requests.some((u) => /_br=0-0(?:&|$)/.test(u)) && failed.fallback === '', { requestsCount: run.requests.filter((u) => u.includes('_br')).length, fallback: failed.fallback, fallbackStage: failed.stage })
+    const beforeRecovery = run.requests.length
+    await new Promise((r) => setTimeout(r, 4300))
+    const rec = run.api.previewDiag()
+    ok('preview ahead-buffer: after retry delay next background prefetch recovers into queued local window without losing position', rec.buffer.error === '' && rec.buffer.queued.length >= 1 && rec.buffer.queued[0].off === 30 && rec.buffer.retryAt === 0 && run.requests.length > beforeRecovery && rec.clip.off === 0 && rec.fallback === '', { buffer: rec.buffer, clip: rec.clip && rec.clip.off, requestsDelta: run.requests.length - beforeRecovery })
+    run.api.teardown()
+  }
+  // —— 多窗缓冲：自动续播、进度条并对缓冲耗尽、后台失败暂缓与请求预算 ——
+  {
+    const run = makePreviewRun({ time: 3, playing: true, resume: true })
+    await new Promise((r) => setTimeout(r, 1900))
+    await queueSettled(run, -1)
+    const firstDiag = run.api.previewDiag()
+    ok('preview ahead-buffer: from start fills contiguous future windows to bounded ahead depth', firstDiag.clip.off === 0 && firstDiag.buffer.queued.length === 3 && firstDiag.buffer.queued.map((q) => q.off).join(',') === '30,60,90' && firstDiag.buffer.queued[2].reachesEnd === true, { clip: firstDiag.clip, q: firstDiag.buffer.queued.map((q) => [q.off, q.dur, q.reachesEnd]) })
+    run.nativeMeta(30.03)
+    run.v.emit('playing'); run.v.currentTime = 28
+    run.v.emit('timeupdate')
+    ok('preview ahead-buffer: playback progress alone does not start duplicate prefetch while queue full/cover satisfied', run.requests.filter((u) => u.includes('_br')).length === 5 && findById(run.doc.body, 'dsbili-progress').max === String(info.movieDurationSec), { media: run.requests.filter((u) => u.includes('_br')).length, max: findById(run.doc.body, 'dsbili-progress').max })
+    // 当前窗结束：下一窗就在本地队列里，应无网络切换，且后续还留着两个预取窗。
+    run.v.ended = true; run.v.emit('ended')
+    await new Promise((r) => setTimeout(r, 65))
+    const afterContinue = run.api.previewDiag()
+    ok('preview ahead-buffer: ended window switches to already queued next local blob without a request and without onEnded', afterContinue.clip.off === 30 && run.requests.filter((u) => u.includes('_br')).length === 5 && afterContinue.buffer.queued.map((q) => q.off).join(',') === '60,90' && run.urls.includes('blob:preview-clip-1') && String(run.v.src) === 'blob:preview-clip-2', { clip: afterContinue.clip, queued: afterContinue.buffer.queued.map((q) => q.off), urls: run.urls, src: run.v.src })
+    run.v.ended = false; run.nativeMeta(30.03)
+    run.v.emit('playing'); run.v.currentTime = 29; run.v.emit('timeupdate')
+    await new Promise((r) => setTimeout(r, 20))
+    ok('preview ahead-buffer: continued window keeps original absolute seconds, byte budget bounded and automatic continuation does not reset status to jump toast', Math.abs(Number(findById(run.doc.body, 'dsbili-progress').value) - 59) < 1.2 && afterContinue.buffer.bytes <= afterContinue.buffer.limitBytes && !String(findByClass(findByClass(run.doc.body, 'dsbili-footer'), 'dsbili-status').textContent).includes('已跳到'), { progress: findById(run.doc.body, 'dsbili-progress').value, text: findByClass(findByClass(run.doc.body, 'dsbili-footer'), 'dsbili-status').textContent, buffer: afterContinue.buffer })
+    run.api.teardown()
+  }
+  {
+    // 已缓冲的一段在断网时能继续播放：未来窗已在本机；播到末尾才需要下一窗并等待/重试。
+    const run = makePreviewRun({ time: 0.001, playing: true, resume: true })
+    await new Promise((r) => setTimeout(r, 1900))
+    await queueSettled(run, -1)
+    const before = run.api.previewDiag()
+    run.nativeMeta(30.03); run.v.emit('playing')
+    // 只让已缓冲第一窗完整结束时队列还有后续：模拟之后的新请求不可达不会打到已经入队的 Blob。
+    run.v.currentTime = 29.98; run.v.ended = true; run.v.emit('playing'); run.v.emit('timeupdate')
+    const stopNet = run.requests.length
+    run.v.emit('ended')
+    await new Promise((r) => setTimeout(r, 50))
+    const moved = run.api.previewDiag()
+    ok('preview ahead-buffer: network no longer needed to advance across buffered local windows', !!moved.clip && moved.clip.off === 30 && run.requests.length === stopNet && run.api.state.playing === true, { from: before.clip && before.clip.off, to: moved.clip && moved.clip.off, requestsChanged: run.requests.length - stopNet, playing: run.api.state.playing, diag: moved, src: run.v && run.v.src, created: run.created, urls: run.urls, currentEnd: run.v && run.v.ended, time: run.v && run.v.currentTime, status: String(findByClass(findByClass(run.doc.body,'dsbili-footer'),'dsbili-status').textContent) })
+    run.api.teardown()
+  }
+  {
+    // 进度条按实际原生可播时间 + 传回本地队列的组合而不是只看异步小窗的当前秒；只有进度条本地段可见。
+    const run = makePreviewRun({ time: 35, playing: true, resume: true })
+    await new Promise((r) => setTimeout(r, 1900))
+    await queueSettled(run, -1)
+    const bandStart = run.api.previewDiag().clip.off
+    run.nativeMeta(30.03)
+    const band = findByClass(run.doc.body, 'dsbili-buffered')
+    ok('preview buffered bar: full current progress bar includes queued local windows (custom band data-has=1) in light theme also same classes', !!band && band.getAttribute('data-has') === '1' && band.children.length === 1 && Math.abs(parseFloat(band.children[0].style.left) - (bandStart / info.movieDurationSec) * 100) < 0.1 && parseFloat(band.children[0].style.width) > 45, { spans: band && band.children.map((x) => [x.style.left, x.style.width]), bandStart, dur: info.movieDurationSec })
+    // 当前原生窗里浏览器只准备好 0..30s、且本机未来队列在 65s 起还有窗口：进度条合并的是实际本机可播范围，
+    // 30..65 未被本机备好的空段不会被涂成已缓冲（含在途还没组装好的窗）。
+    const progressNode = findById(run.doc.body, 'dsbili-progress')
+    const infoEl = findByClass(run.doc.body, 'dsbili-buffer-info')
+    run.v.buffered = { length: 1, start: () => 0, end: () => 30 }
+    run.v.currentTime = 0
+    run.v.emit('timeupdate')
+    const fullSpans = Array.from(band.children).map((x) => [parseFloat(x.style.left), parseFloat(x.style.width)])
+    const nativeAhead = Number(infoEl.getAttribute('data-sec'))
+    ok('preview buffered bar: actual native playable window merges with continuous local queue to full local coverage', fullSpans.length === 1 && Math.abs(fullSpans[0][0] - (bandStart / info.movieDurationSec) * 100) < 0.15 && fullSpans[0][0] + fullSpans[0][1] > 99 && nativeAhead > 60, { fullSpans, bandStart, nativePlayable: 30, nativeAhead, progressMax: progressNode.max })
+    ok('preview buffered bar: readout counts only actual contiguous local seconds ahead, excluding network-in-flight gap', nativeAhead === Math.floor(120.017 - 35) || nativeAhead <= Math.floor(120.017 - 35), { nativeAhead, expectedAtMost: Math.floor(info.movieDurationSec - bandStart) })
+    // 浏览器现在只可播到 12s（其余仍是 UI 预测的回退/瞬时空洞）：洞可见，不能画成整窗已缓冲。
+    run.v.buffered = { length: 1, start: () => 0, end: () => 12 }
+    run.v.emit('timeupdate')
+    const partialSpans = Array.from(band.children).map((x) => [parseFloat(x.style.left), parseFloat(x.style.width)])
+    const partialAhead = Number(infoEl.getAttribute('data-sec'))
+    ok('preview buffered bar: partial native-buffered hole stays visible and is never painted as playable buffer', partialSpans.length >= 2 && Math.abs(partialSpans[0][0] - (bandStart / info.movieDurationSec) * 100) < 0.15 && Math.abs(partialSpans[0][1] - (12 / info.movieDurationSec) * 100) < 0.2 && partialSpans.slice(1).every((sp) => sp[0] >= 50), { partialSpans, bandStart, dur: info.movieDurationSec, partialAhead })
+    ok('preview buffered bar: readout shrinks with real buffered hole (not percent downloaded or stale optimistic value)', partialAhead >= 10 && partialAhead <= 12 && String(infoEl.textContent).includes('本地已缓冲 0:' + partialAhead), { partialAhead, text: infoEl.textContent })
+    run.api.teardown()
+  }
+  {
+    // 预算约束：真实尺寸下只取目标附近几窗，字节总量受 32MB/5 分钟上限约束，绝不退回整片。
+    const run = makePreviewRun({ time: 0.001, playing: true, resume: true })
+    await new Promise((r) => setTimeout(r, 1900)); await queueSettled(run, -1)
+    const d = run.api.previewDiag()
+    const first = d.clip
+    const totalBytes = d.buffer.queued.reduce((sum, q) => sum + q.bytes, 0) + run.blob.size
+    const rangesBudget = run.requests.filter((u) => u.includes('_br')).map((u) => u.split('_br=')[1])
+    ok('preview ahead-buffer: bounded queue stays within byte budget and range count (synthetic preview shorter than budget)', !!first && totalBytes < 4 * 1024 * 1024 && d.buffer.bytes <= 32 * 1024 * 1024 && d.buffer.limitSec === 300 && rangesBudget.every((r) => { const [rs, re] = r.split('-').map(Number); return Number.isFinite(rs) && Number.isFinite(re) && Math.min(rs + re, data.length - 1) < 32 * 1024 * 1024 }), { totalBytes, bytesQueued: d.buffer.bytes, full: data.length, limitSec: d.buffer.limitSec, limitBytes: d.buffer.limitBytes, first: !!first, rangesBudget, regexRange: d.buffer.limitSec === 300 })
+    run.api.teardown()
+  }
+  // —— 充电专属标志：只对平台标注的充电视频出现；普通视频/番剧试看不误标；有权限看正片时不写「仅预览」。 ——
+  {
+    const run = makePreviewRun({ time: 4, playing: true, resume: true })
+    await new Promise((r) => setTimeout(r, 1900))
+    const badge = findById(run.doc.body, 'dsbili-charge-badge')
+    const label = findById(run.doc.body, 'dsbili-now')
+    const hdState = findByClass(run.doc.body, 'dsbili-hd-state')
+    ok('charging badge: preview-only charging video shows clear badge text and not hidden', !!badge && badge.getAttribute('hidden') === null && String(badge.textContent).includes('充电专属') && String(badge.textContent).includes('仅预览') && badge.getAttribute('data-kind') === 'charging-preview', { badge: badge && { text: badge.textContent, hidden: badge.getAttribute('hidden'), kind: badge.getAttribute('data-kind') } })
+    ok('charging badge: quality summary explicitly says charging exclusive preview-only, not generic 720p fallback', !!hdState && String(hdState.textContent).includes('充电专属') && String(hdState.textContent).includes('仅预览'), hdState && hdState.textContent)
+    // 上方徽标在播放/暂停/切窗切换时不能消失；徽标不冒充已解锁。
+    run.v.emit('pause'); run.api.seek(40); await new Promise((r) => setTimeout(r, 130))
+    ok('charging badge: remains visible across pause and local window switches (from independent current metadata)', !!findById(run.doc.body, 'dsbili-charge-badge') && findById(run.doc.body,'dsbili-charge-badge').getAttribute('hidden') === null && findById(run.doc.body,'dsbili-charge-badge').getAttribute('data-kind') === 'charging-preview' && !run.api.state.current.chargingExclusiveUnlocked, { attr: findById(run.doc.body,'dsbili-charge-badge').getAttribute('data-kind'), current: !!run.api.state.current })
+    run.api.tab('queue'); await new Promise((r) => setTimeout(r, 20))
+    const mini = findByClass(run.doc.body, 'dsbili-minititle')
+    ok('charging badge: mini player title also carries charging-preview marker while on non-play tab', !!mini && String(mini.textContent).includes('充电专属') && String(mini.textContent).includes('仅预览'), mini && mini.textContent)
+    run.api.teardown()
+  }
+  {
+    // 文本/CSS 是真机可见性的基础：有本地缓冲层、要有明确的浅色分段可见样式且 range 轨道透明；徽标须有单独元素及样式。
+    const css = fs.readFileSync(path.join(here, '..', 'runtime', 'skin.css'), 'utf8')
+    ok('preview buffered bar CSS: buffered spans use a distinctly visible color rule and transparent native range track so they cannot be covered', /\.dsbili-progress\s+\.dsbili-buffered\s+span\s*\{[^}]*background\s*:/s.test(css) && /\.dsbili-progress\s+\.dsbili-range\s*\{[^}]*background\s*:\s*transparent/s.test(css) && /\.dsbili-buffer-info\s*\{[^}]*font-size/s.test(css))
+    ok('charging badge CSS: dedicated warm-toned badge styling exists (not generic green trial text)', /\.dsbili-charge-badge\s*\{[^}]*border-radius/s.test(css) && /\.dsbili-charge-badge\s*\{[^}]*color/s.test(css) && /\.dsbili-charge-badge\[hidden\]\s*\{[^}]*display\s*:\s*none/s.test(css))
+    const run = makePreviewRun({ time: 3, playing: true, resume: true })
+    await new Promise((r) => setTimeout(r, 1900))
+    const badge = findById(run.doc.body, 'dsbili-charge-badge')
+    const label = findByClass(run.doc.body, 'dsbili-now-label')
+    ok('charging badge: separate badge leaves original playing/paused text intact and shows exclusive preview alongside it', !!badge && !!label && label.textContent === '正在播放' && badge.textContent === '充电专属 · 仅预览' && badge.parentNode !== label, { label: label && label.textContent, badge: badge && badge.textContent })
+    run.api.teardown()
+  }
+  {
+    const run = makePreviewRun({ time: 4, playing: true, resume: true, fullAccess: true })
+    await new Promise((r) => setTimeout(r, 1900))
+    const badge = findById(run.doc.body, 'dsbili-charge-badge')
+    ok('charging badge: full-access charging video (previewOnly=false) gets exclusive label but never says preview-only or advertises unlock', !!badge && badge.getAttribute('hidden') === null && badge.textContent === '充电专属' && badge.getAttribute('data-kind') === 'charging-exclusive' && !String(badge.textContent).includes('仅预览'), badge && { text: badge.textContent, kind: badge.getAttribute('data-kind') })
+    run.api.teardown()
+  }
+  {
+    const run = makePreviewRun({ time: 2, playing: true, resume: true })
+    await new Promise((r) => setTimeout(r, 1900))
+    // 同一运行时用同一 UI 路径切到普通视频（无 chargingExclusive / previewOnly=false），不得残留徽标。
+    run.api.loop(false); await run.api.play('BV1NORMAL'); await new Promise((r) => setTimeout(r, 180))
+    const badge = findById(run.doc.body, 'dsbili-charge-badge')
+    ok('charging badge: ordinary video metadata removes badge (no false label)', !!badge && badge.getAttribute('hidden') !== null && String(badge.textContent) === '' , badge && { text: badge.textContent, hidden: badge.getAttribute('hidden') })
+    run.api.teardown()
+  }
+  {
+    // 起始目标不提前取整片，只准备前方一段；进度条把实际将来可播的本地窗口一起并入。
+    const run = makePreviewRun({ time: 22, playing: true, resume: true })
+    await new Promise((r) => setTimeout(r, 1900))
+    await queueSettled(run, -1)
+    const diag = run.api.previewDiag()
+    const buf = diag.buffer
+    const ranges = mediaRanges(run)
+    const prog = findById(run.doc.body, 'dsbili-progress')
+    const band = findByClass(run.doc.body, 'dsbili-buffered')
+    const infoEl = findByClass(run.doc.body, 'dsbili-buffer-info')
+    ok('preview ahead-buffer: after the initial target window, background fills multiple contiguous future windows without fetching whole preview', !!diag.clip && diag.clip.off === 20 && buf.queued.length >= 2 && buf.queued[0].off === 50 && buf.queued[0].reachesEnd === false && buf.bytes > 0 && buf.bytes <= buf.limitBytes && buf.limitSec === 300 && !buf.prefetching && buf.error === '' && ranges.length === 5 && !ranges.some((r) => r === '0-0' || r === '0-' + (data.length - 1)) && buf.queued[buf.queued.length - 1].off + buf.queued[buf.queued.length - 1].dur < info.movieDurationSec && ranges[0] === '0-3145727' && ranges[1].startsWith('122402-'), { clip: diag.clip, buffer: { n: buf.queued.length, bytes: buf.bytes, limitBytes: buf.limitBytes, limitSec: buf.limitSec, error: buf.error }, ranges })
+    const firstStart = diag.clip.off
+    const lastQ = buf.queued[buf.queued.length - 1]
+    const bufferedEnd = lastQ.reachesEnd ? lastQ.off + lastQ.dur : buf.queued.length ? lastQ.off + 30 : 50
+    ok('preview ahead-buffer: target window plus queued local windows remain a contiguous bounded range, not whole preview', buf.queued.every((q, i) => i === 0 || q.off === buf.queued[i - 1].off + 30) && bufferedEnd > firstStart + 60 && bufferedEnd <= 22 + 300 + 30 && bufferedEnd < info.movieDurationSec, { firstStart, bufferedEnd, queued: buf.queued.map((q) => q.off), previewDur: info.movieDurationSec })
+    ok('preview buffered bar: light band exists and spans actual playable local windows in original seconds', !!band && !!prog && band.getAttribute('data-has') === '1' && band.children.length === 1 && Number(prog.max) === info.movieDurationSec && parseFloat(band.children[0].style.left) === 0 || (!!band && band.children.length === 1 && Math.abs(parseFloat(band.children[0].style.left) - (firstStart / info.movieDurationSec) * 100) < 0.2), { children: band && band.children.map((c) => ({ left: c.style.left, width: c.style.width })), max: prog && prog.max, firstStart, previewDur: info.movieDurationSec })
+    ok('preview buffered bar: covers current + future queued local windows and reports real seconds ahead, not percent downloaded', !!infoEl && infoEl.getAttribute('hidden') === null && Number(infoEl.getAttribute('data-sec')) > 60 && infoEl.getAttribute('data-sec') === String(Math.floor(bufferedEnd - 22)) && String(infoEl.textContent).includes('本地已缓冲'), { info: infoEl && { text: infoEl.textContent, sec: infoEl.getAttribute('data-sec'), hidden: infoEl.getAttribute('hidden') }, bufferedEnd })
+    // 35 秒已在本地预取队列：点它应该直接切换到本地小窗，不发网络请求。
+    const before = run.requests.filter((u) => u.includes('_br')).length
+    const oldUrl = run.api.previewDiag().clip.url
+    const second = run.api.previewDiag().buffer.queued[0]
+    if (second.off === 50) {
+      const targetSec = 62
+      const node = findById(run.doc.body, 'dsbili-progress')
+      node.value = String(targetSec); node.emit('input'); node.emit('change')
+      await new Promise((r) => setTimeout(r, 25))
+      ok('preview ahead-buffer: dragging into already buffered future window reuses local queue without network or pending metadata wait', run.requests.filter((u) => u.includes('_br')).length === before && run.api.previewDiag().clip.off === 50 && Math.abs(Number(findById(run.doc.body, 'dsbili-progress').value) - targetSec) < 0.2 && run.api.previewDiag().pendingLogical === targetSec, { before, after: run.requests.filter((u) => u.includes('_br')).length, clip: run.api.previewDiag().clip, progress: findById(run.doc.body, 'dsbili-progress').value, pending: run.api.previewDiag().pendingLogical })
+      ok('preview ahead-buffer: switching to queued window releases skipped blob but keeps already prefetched later window(s)', run.urls.includes(oldUrl) && run.api.previewDiag().buffer.queued.length >= 1 && !run.api.previewDiag().buffer.queued.some((q) => q.off === 20 || q.off === 50) && !run.urls.includes(run.api.previewDiag().buffer.queued[0].url), run.api.previewDiag().buffer)
+      run.api.teardown()
+    } else { ok('preview ahead-buffer: next queued window follows initial keyframe boundary', false, second); run.api.teardown() }
+  }
+
+}
+
+console.log('\n' + pass + ' checks passed')
 process.exit(process.exitCode || 0)

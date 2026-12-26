@@ -358,16 +358,38 @@ export function apply(ctx) {
             // PGC 的季/集接口和 playurl 都要登录态（会员完整播放靠它）；hd=0 表示前端
             // 明确要单文件（MSE 回退/720p），此时仍带 Cookie（试看判定不需要，但一致更稳）。
             const cookie = hd || pgcRef ? buildCookieHeader(homeDir) : ''
+            // 普通视频：只有「恢复上次观看」才让账号断点参与选 P + 选秒。?resume=1 由前端在
+            // 恢复时带上；读不到账号进度后前端会去掉这个标记，用本机 pid 重试。
+            // 手动选片、点分P、切画质、列表连播不带这个参数，带 cookie 也只按明确给的 P 解析。
+            // 匿名请求不查询账号。
+            const resumeWanted = url.searchParams.get('resume') === '1'
+            const prevAuth = buildCookieHeader(homeDir)
+            const bvResume = !pgcRef && resumeWanted && prevAuth !== ''
             const task = pgcRef
               ? resolvePgcHd(pgcRef, cookie, qn || undefined, pid || undefined, { forceSingle: hdParam === '0' })
-              : hd
-                ? resolveBvidHd(input, cookie, qn || undefined, pid || undefined)
-                : resolveBvid(input, pid || undefined)
+              : bvResume
+                // 把本机记着的 pid 一并交给解析器：账号读取失败时它会原样保留该 P，
+                // 便于前端直接按本机集/秒完整回退；账号给了有效断点时以账号的 P 为准。
+                ? resolveBvidHd(input, prevAuth, hd ? qn || undefined : 64, pid || 1, { accountResume: true })
+                : hd
+                  ? resolveBvidHd(input, cookie, qn || undefined, pid || undefined)
+                  : resolveBvid(input, pid || undefined)
             task
               .then((result) => {
                 // 直连本机 HTTP 时，把 mediaBase 挂到结果上（单文件 src 与 DASH 各轨的 media 都是相对路径）。
                 if (mediaBase !== '' && result && typeof result.src === 'string' && result.src.charAt(0) === '/') {
                   result.mediaBase = mediaBase
+                }
+                // 普通视频的账号续播状态：found 按账号选好的 P+秒；unavailable 由前端按本机
+                // bvid/pid/time 回退；none 是账号明确无记录，从 P1 开头。不返回任何 Cookie。
+                if (bvResume && result && result.ok === true) {
+                  result.resumeVia = 'account'
+                  if (result.accountState === 'unavailable') {
+                    result.resumeFallback = {
+                      bvid: input,
+                      pid: Math.max(1, Math.floor(Number(pid) || 1)),
+                    }
+                  }
                 }
                 sendJson(res, result.ok ? 200 : 422, result)
               })

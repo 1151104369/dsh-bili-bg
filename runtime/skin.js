@@ -360,6 +360,7 @@
   var titleEl = null
   var metaEl = null
   var nowLabelEl = null
+  var chargingBadgeEl = null
   var statusEl = null
   var listEl = null
   var inputEl = null
@@ -420,6 +421,7 @@
   var progressSkipMarks = null // 进度条上的「跳过片头/片尾」标记（官方 op.end / ed.start）
   var progressThumb = null // 自绘滑块圆点（原生 thumb 在部分内核里垂直锚定不可控，自绘保对齐）
   var progressTime = null
+  var previewBufferInfoEl = null // 进度条下本地可播缓冲的秒数说明（仅在预览单文件有真实数据时出现）
   var pageWrap = null
   // 番剧的预告/花絮/PV（season.section）单独一行，不混进正片「第N话」选集。
   var sectionWrap = null
@@ -505,14 +507,21 @@
   // 不预热的话「切回 720p」要等 moov 下完（数秒）。预热后切回可命中缓存，几乎是瞬间。
   var warmEl = null
   var warmTimer = null
-  // PGC 单文件/试看：dsh-app 转发层下 <video> 拿不到 seekable（Content-Length 被吞），
-  // 用户拖动时按需把整段下载成 Blob 再跳（Blob 本地可 seek）。仅对番剧单文件启用。
-  var pgcBlobUrl = ''
-  var pgcBlobBusy = false
-  var pgcBlobPromise = null
-  var pgcBlobWanted = null
-  var pgcBlobPct = 0
-  var pgcBlobCtrl = null
+  // 代理转发的单文件（番剧试看/充电专属预览/匿名 720p 等）：dsh-app 转发层下 <video>
+  // 拿不到 seekable（Content-Length 被吞），用户拖动或续播时按需把整段下载成 Blob 再跳
+  //（Blob 本地可 seek）。不再只限番剧：普通视频的平台预览同样只有这段单文件。
+  var blobSeekUrl = ''
+  var blobSeekBusy = false
+  var blobSeekPromise = null
+  var blobSeekWanted = null
+  // 续播时在 Blob 就绪前故意不加载代理源（避免先从 0 出声）：就绪后按这个意图起播。
+  var blobSeekAutoPlay = null
+  // 最近一次「续播/拖动」交给原生 seek 或 MSE 播放器的目标秒数。seek 在部分内核是异步的，
+  // 刚交出去时 video.currentTime 还可能是 0；落盘时用它兜底，别把账号恢复到的进度写成 0。
+  // 一旦 video.currentTime 有了真实值（>1s）或用户自己把进度拖回开头，就清掉不再使用。
+  var resumeTimeHint = null
+  var blobSeekPct = 0
+  var blobSeekCtrl = null
   // 单文件加载时，先显示「缓冲中…」，等真正 loadeddata 再显示「正在播放」。
   var playingPending = false
 
@@ -722,7 +731,7 @@
       }
       onVideoError('播放源出错（' + video.error.code + '）')
     })
-    video.addEventListener('ended', onEnded)
+    video.addEventListener('ended', onVideoEnded)
     // 弹幕 rAF 只在播放活跃时跑：这些事件负责把暂停/缓冲后的循环重新叫醒（dmWake 已在跑时 no-op）
     ;['play', 'playing', 'seeked', 'canplay', 'loadeddata'].forEach(function (type) {
       video.addEventListener(type, dmWake)
@@ -730,7 +739,20 @@
     // 视频倍速变了：整层弹幕动画的 playbackRate 立即统一成新倍速（不再每帧逐条比较）
     video.addEventListener('ratechange', dmApplyDomRate)
     video.addEventListener('seeked', function () {
+      if (previewClip) {
+        previewSeekPending = false
+        syncPreviewClock()
+      }
       updateProgressUi()
+    })
+    video.addEventListener('playing', function () {
+      if (previewClip) syncPreviewClock()
+    })
+    video.addEventListener('pause', function () {
+      if (previewClip) syncPreviewClock()
+    })
+    video.addEventListener('ratechange', function () {
+      if (previewClip) syncPreviewClock()
     })
     video.addEventListener('loadedmetadata', onLoadedMetadata)
     video.addEventListener('timeupdate', onTimeUpdate)
@@ -761,12 +783,39 @@
   /** 把"续播"暂存的位置落到 video 上（元数据/数据就绪时各试一次）。 */
   function applyPendingSeek() {
     if (st.pendingSeek === null || video === null) return
+    // 已切到本地 Blob（activateBlobSeek 已消费并落位）：pendingSeek 已在激活时清掉，这里不会再到。
+    // 正在加载 blob: 的过渡态：applyPendingSeek 不灌位置（旧 MSE 元素也可能触发）。
     var target = st.pendingSeek
     st.resumeTarget = Number(target) > 2 ? Number(target) : null
+    if (Number(target) > 1) resumeTimeHint = Number(target)
     // MSE 模式：交给播放器按两轨对称 seek（未就绪时它自己排队）。
     if (st.hdEffective && dashPlayer !== null) {
       st.pendingSeek = null
       dashPlayer.seek(target)
+      return
+    }
+    // 相对代理的单文件（番剧试看/普通视频平台预览）：dsh-app 下没有真实 seekable，
+    // 直接赋值会被钳回 0并让续播位置丢在从 0 开始的播放里。改为走 Blob 缓存，就绪后跳回目标。
+    // 注意要跳过正在加载的 blob: 源本身（已从缓存续播成功或已切成本地 Blob），否则会递归缓存。
+    var alreadyBlob = typeof video.src === 'string' && video.src.indexOf('blob:') === 0
+    if (!alreadyBlob && isProxySingleFile() && canBlobSeek()) {
+      var proxyTarget = Number(target) || 0
+      if (!(proxyTarget > 0)) return
+      st.pendingSeek = proxyTarget
+      if (canPreviewFastClip() && !previewIndexUnsupported()) {
+        // 充电专属预览等：续播只需目标附近窗口，不必先等整段下载。
+        if (previewClip && String(video.src || '') === previewClip.url && previewNativeSeek(proxyTarget)) {
+          st.pendingSeek = null
+          return
+        }
+        var resumeIntent = blobSeekAutoPlay !== null ? blobSeekAutoPlay === true : st.playing === true
+        if (!previewClipBusy) {
+          requestPreviewClip(proxyTarget, resumeIntent, true, 'resume')
+        }
+        return
+      }
+      // 用尚未被覆盖的起播意图（blobSeekAutoPlay）或 st.playing；避免中途 pause() 改掉它。
+      blobResume(proxyTarget, blobSeekAutoPlay !== null ? blobSeekAutoPlay === true : st.playing === true)
       return
     }
     try {
@@ -797,6 +846,7 @@
   function onTimeUpdate() {
     if (st.progressDragging) return
     updateProgressUi()
+    if (previewClip) maybePrefetchPreviewNext()
     var now = Date.now()
     if (now - lastPlaybackPersist > 5000) {
       lastPlaybackPersist = now
@@ -874,8 +924,15 @@
   /** 把播放位置直接跳到目标秒（MSE 走 dash 播放器，否则改 video.currentTime）。 */
   function seekPlaybackTo(sec) {
     var target = Math.max(0, Number(sec) || 0)
+    // 主动改播放位置（跳过片头片尾/回放等）：之前续播目标的兜底不再适用。
+    resumeTimeHint = null
+    st.resumeTarget = null
     if (dashPlayer !== null) dashPlayer.seek(target)
     else if (video !== null) {
+      if (previewClip) {
+        if (!previewNativeSeek(target) && !previewQueuedSeek(target, st.playing === true || previewClipAutoPlay === true)) requestPreviewClip(target, st.playing === true || previewClipAutoPlay === true, false, 'seek')
+        return
+      }
       try {
         video.currentTime = target
       } catch (e) {
@@ -935,6 +992,12 @@
     lastFrameAt = now
     if (dashPlayer !== null) dashPlayer.seek(t + 0.4)
     else {
+      if (previewClip) {
+        // 局部窗口时不越过窗口尾；靠接下一窗处理。
+        if (previewContinueWaiting || previewBufferCtrl || previewBufferRetryAt > Date.now()) return
+        if (!previewNativeSeek(t + 0.4) && !previewQueuedSeek(t + 0.4, true)) continuePreviewClip()
+        return
+      }
       try {
         video.currentTime = t + 0.4
       } catch (e2) {
@@ -1092,7 +1155,7 @@
     if (!cid) return
     var t = 0
     try {
-      t = isFinite(video.currentTime) ? video.currentTime : 0
+      t = videoTime()
     } catch (e) {
       return
     }
@@ -1125,6 +1188,8 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
+          // 关闭窗口/刷新时也能把最后一次进度发完（请求体很小，适合 keepalive）。
+          keepalive: true,
         })
         .then(function (res) {
           return res.json()
@@ -1191,22 +1256,22 @@
   /** 把缓冲区间画进进度条底下的缓冲层（一段一个 span，空洞就是空隙）。 */
   function renderBuffered() {
     if (progressBuffered === null) return
-    var dur = 0
-    try {
-      dur = isFinite(video.duration) && video.duration > 0 ? video.duration : 0
-    } catch (e) {
-      /* ignore */
-    }
-    if (dur <= 0 && st.duration > 0) dur = st.duration
+    var dur = playbackDisplayDuration()
     if (!(dur > 0)) {
       if (bufferedSig !== 'z') {
         bufferedSig = 'z'
         progressBuffered.textContent = ''
         progressBuffered.setAttribute('data-has', '0')
       }
+      renderPreviewBufferInfo([])
       return
     }
     var rs = playableBufferedRanges()
+    if (previewClip) {
+      // 局部片段自己的 video.buffered 是原生 0..30s，按逻辑起点平移；再把已经完整取回、
+      // 马上可以接播的后续本地小窗并入，才是整条进度条上真正可播的缓冲。
+      rs = previewPlayableBufferedRanges()
+    }
     // 签名按 0.1% 粒度取整：CSV 式拼接，避免每 250ms 把同一份底纹删了重建
     var parts = [String(Math.round(dur * 10))]
     for (var si = 0; si < rs.length; si += 1) {
@@ -1216,7 +1281,11 @@
       parts.push(Math.round(s0 * 10) / 10 + ':' + Math.round(e0 * 10) / 10)
     }
     var sig = parts.join('|')
-    if (sig === bufferedSig) return
+    if (sig === bufferedSig) {
+      // 区间没变不代表剩余秒数没变：缓冲条不动时「已缓冲 N:NN」仍要随播放倒计时。
+      renderPreviewBufferInfo(rs)
+      return
+    }
     bufferedSig = sig
     progressBuffered.textContent = ''
     for (var i = 0; i < rs.length; i += 1) {
@@ -1229,6 +1298,26 @@
       progressBuffered.appendChild(span)
     }
     progressBuffered.setAttribute('data-has', rs.length > 0 ? '1' : '0')
+    renderPreviewBufferInfo(rs)
+  }
+  /** 仅预览本地窗口显示：缓冲到当前播放点之后多少秒。没有已组装数据就不显示、不虚报。 */
+  function renderPreviewBufferInfo(rs) {
+    if (previewBufferInfoEl === null) return
+    if (!previewClip) {
+      previewBufferInfoEl.setAttribute('hidden', '')
+      previewBufferInfoEl.setAttribute('data-sec', '0')
+      return
+    }
+    var now = videoTime()
+    var maxEnd = now
+    for (var bri = 0; bri < rs.length; bri += 1) {
+      if (rs[bri][0] <= now + 0.6 && rs[bri][1] > maxEnd) maxEnd = rs[bri][1]
+    }
+    var ahead = Math.max(0, Math.floor(maxEnd - now))
+    // 用实际本机 Blob 的前向覆盖（不是网络正在取或磁盘缓存中的整片）。
+    previewBufferInfoEl.removeAttribute('hidden')
+    previewBufferInfoEl.setAttribute('data-sec', String(ahead))
+    previewBufferInfoEl.textContent = ahead > 0 ? '本地已缓冲 ' + formatTime(ahead) : '当前小窗已可取用'
   }
 
   /** 把当前进度/时长写到进度条与时间文字。 */
@@ -1279,15 +1368,15 @@
   }
   function updateProgressUi() {
     if (video === null) return
-    var dur = 0
+    var dur = playbackDisplayDuration()
     var cur = 0
     try {
-      dur = isFinite(video.duration) && video.duration > 0 ? video.duration : 0
-      cur = isFinite(video.currentTime) ? video.currentTime : 0
+      cur = videoTime()
     } catch (e) {
       /* ignore */
     }
     // 浏览器还没解析出时长时，用播放接口返回的 duration 兜底，保证进度条刻度正确。
+    // 非预览路径：浏览器还没解析出时长时，用播放接口返回的 duration 兜底。
     if (dur <= 0 && st.duration > 0) dur = st.duration
     renderSkipMarks(dur)
     if (progressRange !== null) {
@@ -1348,6 +1437,8 @@
   }
 
   function hideLayer() {
+    // 失去画面焦点/切到专注隐藏时停止前景与后台取数并释放本地预览窗，不把藏起来的视频继续联网缓冲。
+
     if (video !== null) {
       try {
         video.pause()
@@ -1470,6 +1561,72 @@
   }
 
   /**
+   * 当前是否在走「相对代理的单文件」：不是 MSE 分轨，也没有直连本机 http。
+   * dsh-app:// 页面下相对代理会丢 Content-Length，video.seekable 恒为空，
+   * 直接赋 currentTime 会被钳回 0（表现为从头播/拖不动），只能走 Blob 缓存。
+   */
+  function isProxySingleFile() {
+    if (!st.current || !st.srcRel) return false
+    if (st.current.hd === true) return false
+    if (st.hdEffective || dashPlayer !== null) return false
+    return st.srcFallback === true || st.srcAbs === ''
+  }
+
+  /**
+   * 当前代理单文件是否归入「Blob 缓存兜底」范围：
+   *   · 番剧单文件/试看（PGC 一直如此）；
+   *   · 普通视频的平台预览单文件（充电专属等 previewOnly=true：playurl 只给 durl，
+   *     没有 DASH 可切，登录后也拖不动，必须由本地 Blob 提供 seek）。
+   * 匿名普通 BV 的 720p 单文件不在此列：整支可能有几百 MB，不为它自动整段下载；
+   * 用户登录后就能走 DASH。
+   */
+  function isPreviewSingle(cur) {
+    if (!cur || cur.pgc === true || cur.hd === true) return false
+    // 只用宿主明确标注的 previewOnly（充电专属预览）：普通视频 DASH 临时失败回退的单文件
+    // 不能冒充预览，否则会把上百 MB 的正片也当试看片段整段预取/显示错误标签。
+    return cur.previewOnly === true
+  }
+  /** 旧宿主兼容（未重启、没有 previewOnly 字段）：它回退单文件时会带 fallback 文案。 */
+  function oldHostSingleFallback(cur) {
+    return (
+      !!cur &&
+      cur.pgc !== true &&
+      cur.hd !== true &&
+      typeof cur.previewOnly !== 'boolean' &&
+      typeof cur.fallback === 'string' &&
+      // 只认平台拿不到分轨的预览回退；匿名普通 BV 的「高清需登录，已回退 720p」不在此列。
+      (cur.fallback.indexOf('无 DASH 分轨') !== -1 || cur.fallback.indexOf('预览') !== -1)
+    )
+  }
+  function isBlobSingleFile() {
+    if (!st.current || !isProxySingleFile()) return false
+    return st.current.pgc === true || isPreviewSingle(st.current) || oldHostSingleFallback(st.current)
+  }
+
+  /** 当前单文件 <video> 是否真的能原生 seek（有非空 seekable 区间）。 */
+  function coreSingleSeekable() {
+    try {
+      if (video === null || !video.seekable || video.seekable.length === 0) return false
+      var end = Number(video.seekable.end(video.seekable.length - 1)) || 0
+      var start = Number(video.seekable.start(0)) || 0
+      return end > start + 1
+    } catch (e) {
+      return false
+    }
+  }
+
+  /** 当前环境是否支持 Blob 缓存（整段 fetch 成 Blob 后可本地 seek）。 */
+  function canBlobSeek() {
+    return (
+      isBlobSingleFile() &&
+      typeof global.fetch === 'function' &&
+      typeof global.Blob === 'function' &&
+      !!global.URL &&
+      typeof global.URL.createObjectURL === 'function'
+    )
+  }
+
+  /**
    * 高清播放时后台预热 720p 单文件：用隐藏 <video> preload=auto 拉一次（主要是 moov）。
    * 配合 /media 的短时缓存，用户「关高清」切回 720p 时可直接命中缓存，不用再等几秒。
    */
@@ -1532,42 +1689,1693 @@
     warmEl = null
   }
 
-  /** 回收「按需/预取的番剧单文件 Blob」（换视频/关闭时释放内存并中止后台下载）。 */
-  function revokePgcBlob() {
-    if (pgcBlobCtrl) {
-      try {
-        pgcBlobCtrl.abort()
-      } catch (e) {
-        /* ignore */
-      }
-      pgcBlobCtrl = null
+  /** 回收「按需/预取的代理单文件 Blob」（换视频/关闭时释放内存并中止后台下载）。 */
+  // ────────────────────────────── 预览单文件：只取附近片段 ──────────────────────────────
+  //
+  // 充电专属等预览只有一条普通 MP4（实测 25:15 / 90.6MB，索引 moov 在前约 1.9MB）。
+  // 以前的“拖动”要先把整条流下载成 Blob，于是想看 10:00 也要等全部 90MB。这里直接读
+  // ftyp+moov 的样本表，取出目标附近的关键帧视频和对应 AAC 音频，按原样本字节重排成
+  // 一个很小的本地 MP4（每个样本一 chunk、重新写时间/大小/偏移表）。整段缓存仍保留作
+  // 后备：索引不支持的封装（moov 在尾部、fMP4、无 stss 等）或取片段失败就走旧流程。
+  var previewClip = null // 当前 video 正在播的局部片段 { url, offset, nativeDuration, sourceDuration, reachesSourceEnd, nextTarget, coverEnd }
+  // 当前窗口之后已经取回、组装好的连续小窗队列。每个都是可立即切换的本地 Blob；
+  // 预取是后台行为，用户换目标/失败回退/换片时统一释放。只保留未来，不累积已播完的窗。
+  var previewClipQueue = []
+  var previewContinueWaiting = false // 窗口已播到尾，正等后台队列的下一窗就绪
+  var previewBufferCtrl = null // 进行中的后台预取（同一时间只取一窗，按队列顺序填）
+  var previewBufferEpoch = 0 // 取消/换目标后递增，旧请求晚到也不会入队
+  var previewBufferInflightBytes = 0 // 正在组装中的那一窗大小（计划范围），计入预算避免短暂双倍峰值
+  var previewBufferRetryAt = 0
+  var previewClipBusy = false
+  var previewClipCtrl = null
+  var previewClipWanted = null
+  var previewClipAutoPlay = null
+  var previewClipIsResume = false
+  var previewJobToken = 0
+  var previewIndexCache = null // { src, ctrl, promise, info, unsupported }
+  var previewClipWindow = 30 // 秒；从目标所在关键帧起取约 30s，连续播放时提前取下一窗
+  var PREVIEW_BUFFER_AHEAD_SEC = 300 // 后台持续向前保留约 5 分钟，网络波动时由本地小窗顶住
+  var PREVIEW_BUFFER_BYTE_LIMIT = 32 * 1024 * 1024 // Queue 内存/已取字节上限，先到者限制
+  var PREVIEW_BUFFER_MAX_CLIPS = 12
+  var PREVIEW_BUFFER_RETRY_MS = 4000
+  var PREVIEW_HEADER_INIT = 3 * 1024 * 1024
+  var PREVIEW_HEADER_MAX = 32 * 1024 * 1024
+  var previewClipFallbackNote = ''
+  var previewClipFallbackBusy = false
+  var previewDiag = { stage: '', error: '', fallback: '', bufferError: '' } // 只放阶段文案/错误，不含凭据或直链
+  var previewSourceDuration = 0 // 局部窗口的预览流时长；整段后备成功后改由 video.duration 接管
+  var previewPendingLogical = null // 局部窗口已交给 video、等 loadedmetadata 落位时显示的目标秒
+  // 预览片段只在“当前窗口”内可原生播放；逻辑时间仍是平台预览流的绝对秒数。
+  // 以原生 currentTime 为锚、按真实时钟外推，由播放/暂停/seek/timeupdate 校准。
+  var previewClockAt = 0
+  var previewClockPerf = 0
+  var previewClockRate = 1
+  var previewClockRunning = false
+  var previewSeekPending = false
+
+  /**
+   * 当前应显示的进度总时长。普通 BV 的 st.duration 是正片时长（平台 view 接口，如约 5 小时），
+   * 平台给的预览单文件实际只有约 25 分钟。预览里必须用预览流自身长度，不能拿正片时长
+   * 当进度上限（否则停在 10% 左右、或把 25 分钟误当正片还没播完）。非预览保持原优先级。
+   */
+  function previewLogicalDuration() {
+    if (isFinite(previewSourceDuration) && previewSourceDuration > 0) {
+      return Number(previewSourceDuration)
     }
-    pgcBlobPromise = null
-    pgcBlobWanted = null
-    pgcBlobPct = 0
-    pgcBlobBusy = false
-    if (pgcBlobUrl) {
+    if (isPreviewSingle(st.current) || oldHostSingleFallback(st.current)) {
       try {
-        if (global.URL && typeof global.URL.revokeObjectURL === 'function') global.URL.revokeObjectURL(pgcBlobUrl)
+        if (video !== null && isFinite(video.duration) && video.duration > 0) return Number(video.duration)
       } catch (e) {
         /* ignore */
       }
-      pgcBlobUrl = ''
+    }
+    return 0
+  }
+  /** 当前用于进度条/时间的显示时长：预览单文件用实际流时长，其余保持原逻辑。 */
+  function playbackDisplayDuration() {
+    var dur = 0
+    try {
+      dur = video !== null && isFinite(video.duration) && video.duration > 0 ? Number(video.duration) : 0
+    } catch (e) {
+      dur = 0
+    }
+    var previewDur = previewLogicalDuration()
+    if (previewDur > 0) dur = previewDur
+    if (dur <= 0 && st.duration > 0) dur = Number(st.duration) || 0
+    return dur
+  }
+  /**
+   * 把 <video> 的片段内时间换成整条预览流上的秒数。
+   * 没有局部片段（普通单文件/DASH/整段 Blob）时原样返回。显示、弹幕、续播、看门狗
+   * 都必须用逻辑时间，否则在片段开头/结尾会把 10:00 显示成 0:00 或误以为整片播完。
+   */
+  function videoTime() {
+    if (video === null) return 0
+    if (previewPendingLogical !== null) return Math.max(0, Number(previewPendingLogical) || 0)
+    var nativeTime = 0
+    try {
+      if (isFinite(video.currentTime)) nativeTime = Math.max(0, Number(video.currentTime))
+    } catch (e) {
+      nativeTime = 0
+    }
+    if (!previewClip) return nativeTime
+    if (previewSeekPending) {
+      return previewClip.offsetSec + previewClockAt
+    }
+    if (previewClockRunning) {
+      var p = dmPerfNow()
+      if (!(p >= previewClockPerf)) p = previewClockPerf
+      var rate = 1
+      try {
+        rate = isFinite(video.playbackRate) && video.playbackRate > 0 ? Number(video.playbackRate) : 1
+      } catch (e2) {
+        rate = 1
+      }
+      var drift = nativeTime - previewClockAt
+      if (rate !== previewClockRate || Math.abs(drift) > 0.6) {
+        previewClockAt = nativeTime
+        previewClockPerf = p
+        previewClockRate = rate
+      }
+      var logical = previewClip.offsetSec + previewClockAt + ((p - previewClockPerf) / 1000) * previewClockRate
+      var logicalCeiling = previewClip.offsetSec + previewClip.nativeDuration
+      if (previewSourceDuration > 0) logicalCeiling = Math.min(logicalCeiling, previewSourceDuration)
+      return Math.max(previewClip.offsetSec, Math.min(logical, logicalCeiling))
+    }
+    var plainLogical = previewClip.offsetSec + nativeTime
+    if (previewSourceDuration > 0) plainLogical = Math.min(plainLogical, previewSourceDuration)
+    return Math.max(previewClip.offsetSec, Math.min(plainLogical, previewClip.offsetSec + previewClip.nativeDuration))
+  }
+  function syncPreviewClock() {
+    if (video === null) return
+    try {
+      previewClockAt = isFinite(video.currentTime) ? Math.max(0, Number(video.currentTime)) : 0
+    } catch (e) {
+      previewClockAt = 0
+    }
+    previewClockPerf = dmPerfNow()
+    try {
+      previewClockRate = isFinite(video.playbackRate) && video.playbackRate > 0 ? Number(video.playbackRate) : 1
+    } catch (e2) {
+      previewClockRate = 1
+    }
+    previewClockRunning = !previewSeekPending && video.paused === false && video.ended !== true
+  }
+  /** 局部片段内原生 seek：target 是预览流上的绝对秒；越出当前窗口返回 false（调用方取新窗口）。 */
+  function previewNativeSeek(logicalSec) {
+    if (!previewClip || video === null) return false
+    var target = Number(logicalSec)
+    if (!isFinite(target)) return false
+    var local = target - previewClip.offsetSec
+    if (local < -0.05 || local > previewClip.nativeDuration - 0.05) return false
+    local = Math.max(0, Math.min(local, Math.max(0, previewClip.nativeDuration - 0.05)))
+    try {
+      if (Math.abs(Number(video.currentTime) - local) < 0.01) {
+        // 目标已是当前位置（例如重复拖到同一点）：不会派发 seeked，
+        // 仍需清除 pending 标记，让时钟按真实播放进度继续走。
+        previewSeekPending = false
+        previewClockAt = local
+        previewClockPerf = dmPerfNow()
+        syncPreviewClock()
+        return true
+      }
+    } catch (eSame) {
+      /* ignore */
+    }
+    previewSeekPending = true
+    previewClockRunning = false
+    try {
+      video.currentTime = local
+      return true
+    } catch (e) {
+      previewSeekPending = false
+      return false
     }
   }
 
-  function pgcBlobStatusText() {
-    return pgcBlobPct > 0
-      ? '片段缓存中 ' + pgcBlobPct + '%…（完成后自动跳转）'
+
+  function previewClipError(message) {
+    var e = new Error(message)
+    e.clipFallback = true
+    return e
+  }
+  function mp4ReadU32(b, o) {
+    return b[o] * 16777216 + (b[o + 1] << 16) + (b[o + 2] << 8) + b[o + 3]
+  }
+  function mp4ReadS32(b, o) {
+    var v = mp4ReadU32(b, o)
+    return v >= 2147483648 ? v - 4294967296 : v
+  }
+  function mp4ReadU64(b, o) {
+    return mp4ReadU32(b, o) * 4294967296 + mp4ReadU32(b, o + 4)
+  }
+  function mp4ReadS64(b, o) {
+    var hi = mp4ReadU32(b, o)
+    var v = hi * 4294967296 + mp4ReadU32(b, o + 4)
+    return hi >= 2147483648 ? v - 18446744073709552000 : v
+  }
+  function mp4WriteU32(b, o, v) {
+    v = Number(v) >>> 0
+    b[o] = (v >>> 24) & 255
+    b[o + 1] = (v >>> 16) & 255
+    b[o + 2] = (v >>> 8) & 255
+    b[o + 3] = v & 255
+  }
+  function mp4WriteU64(b, o, v) {
+    var hi = Math.floor(v / 4294967296)
+    mp4WriteU32(b, o, hi)
+    mp4WriteU32(b, o + 4, v - hi * 4294967296)
+  }
+  function mp4U32Bytes(v) {
+    var b = new Uint8Array(4)
+    mp4WriteU32(b, 0, v)
+    return b
+  }
+  function mp4TypeAt(b, o) {
+    return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3])
+  }
+  function mp4CopyBytes(b, start, end) {
+    var out = new Uint8Array(end - start)
+    for (var i = start; i < end; i += 1) out[i - start] = b[i]
+    return out
+  }
+  function mp4JoinBytes(parts) {
+    var length = 0
+    for (var i = 0; i < parts.length; i += 1) length += parts[i].length
+    var out = new Uint8Array(length)
+    var pos = 0
+    for (var j = 0; j < parts.length; j += 1) {
+      out.set(parts[j], pos)
+      pos += parts[j].length
+    }
+    return out
+  }
+  function mp4MakeBox(type, parts) {
+    var payload = mp4JoinBytes(parts)
+    if (payload.length + 8 > 4294967295) throw previewClipError('box too large')
+    var out = new Uint8Array(8 + payload.length)
+    mp4WriteU32(out, 0, out.length)
+    for (var i = 0; i < 4; i += 1) out[4 + i] = type.charCodeAt(i)
+    out.set(payload, 8)
+    return out
+  }
+  function mp4MakeFull(type, version, parts) {
+    return mp4MakeBox(type, [new Uint8Array([version, 0, 0, 0])].concat(parts))
+  }
+  function mp4ParseBoxes(b, start, end) {
+    var out = []
+    var pos = start
+    while (pos < end) {
+      if (pos + 8 > end) throw previewClipError('truncated box header')
+      var size = mp4ReadU32(b, pos)
+      var header = 8
+      var type = mp4TypeAt(b, pos + 4)
+      if (size === 1) {
+        if (pos + 16 > end) throw previewClipError('truncated large box')
+        header = 16
+        size = mp4ReadU64(b, pos + 8)
+      } else if (size === 0) {
+        size = end - pos
+      }
+      if (!isFinite(size) || size < header || pos + size > end) throw previewClipError('invalid ' + type + ' box')
+      out.push({ type: type, start: pos, size: size, header: header, content: pos + header, end: pos + size })
+      pos += size
+    }
+    return out
+  }
+  function mp4BoxMap(b, parent) {
+    var list = mp4ParseBoxes(b, parent.content, parent.end)
+    var map = {}
+    for (var i = 0; i < list.length; i += 1) if (!map[list[i].type]) map[list[i].type] = list[i]
+    return map
+  }
+  function mp4ReadEditList(b, trakMap) {
+    if (!trakMap.edts) return 0
+    var edtsKids = mp4ParseBoxes(b, trakMap.edts.content, trakMap.edts.end)
+    var elst = null
+    for (var e = 0; e < edtsKids.length; e += 1) if (edtsKids[e].type === 'elst') elst = edtsKids[e]
+    if (!elst) return 0
+    var c = elst.content
+    var ver = b[c]
+    var count = mp4ReadU32(b, c + 4)
+    if (ver > 1 || count !== 1) throw previewClipError('complex edit list')
+    var entry = c + 8
+    if (entry + (ver === 1 ? 20 : 12) > elst.end) throw previewClipError('truncated elst')
+    var media = ver === 1 ? mp4ReadS64(b, entry + 8) : mp4ReadS32(b, entry + 4)
+    var rate = ver === 1 ? mp4ReadS32(b, entry + 16) : mp4ReadS32(b, entry + 8)
+    if (!(media >= 0) || rate !== 65536) throw previewClipError('unsupported edit list')
+    return media
+  }
+  function mp4ParseTrack(b, trak, total) {
+    var tkMap = mp4BoxMap(b, trak)
+    if (!tkMap.tkhd || !tkMap.mdia) throw previewClipError('incomplete track')
+    var mdiaMap = mp4BoxMap(b, tkMap.mdia)
+    if (!mdiaMap.mdhd || !mdiaMap.hdlr || !mdiaMap.minf) throw previewClipError('incomplete media')
+    var minfMap = mp4BoxMap(b, mdiaMap.minf)
+    if (!minfMap.stbl) throw previewClipError('missing stbl')
+    var stbl = minfMap.stbl
+    var stMap = mp4BoxMap(b, stbl)
+    var handler = mp4TypeAt(b, mdiaMap.hdlr.content + 8)
+    var raw = mp4CopyBytes(b, trak.start, trak.end)
+    var localTrak = { type: handler, trak: tkMap.trak, parts: {} }
+    // 原 trak 的字节只保留必要盒子的副本；tkhd/mdhd 的 duration 在拼新片段时重写。
+    localTrak.tkhdBytes = mp4CopyBytes(b, tkMap.tkhd.start, tkMap.tkhd.end)
+    localTrak.mdhdBytes = mp4CopyBytes(b, mdiaMap.mdhd.start, mdiaMap.mdhd.end)
+    localTrak.hdlrBytes = mp4CopyBytes(b, mdiaMap.hdlr.start, mdiaMap.hdlr.end)
+    localTrak.minfPrefix = mp4CopyBytes(b, mdiaMap.minf.content, stbl.start)
+    localTrak.isVideo = handler === 'vide'
+    localTrak.isAudio = handler === 'soun'
+    if (!localTrak.isVideo && !localTrak.isAudio) return null // 预览通常是 H.264+AAC；不携带其它轨
+    var mh = localTrak.mdhdBytes
+    var mhVer = mh[8]
+    localTrak.timescale = mp4ReadU32(mh, mhVer === 1 ? 28 : 20)
+    if (!(localTrak.timescale > 0)) throw previewClipError('bad timescale')
+    if (!stMap.stsd || !stMap.stts || !stMap.stsz || !stMap.stsc || (!stMap.stco && !stMap.co64) || stMap.stz2) {
+      throw previewClipError('unsupported sample tables')
+    }
+    localTrak.stsdBytes = mp4CopyBytes(b, stMap.stsd.start, stMap.stsd.end)
+    var stsz = stMap.stsz
+    var sc = stsz.content
+    if (b[sc] !== 0) throw previewClipError('unsupported stsz version')
+    var uniformSize = mp4ReadU32(b, sc + 4)
+    var count = mp4ReadU32(b, sc + 8)
+    if (!count || count > 5000000) throw previewClipError('unsupported sample count')
+    var sizes = new Array(count)
+    if (uniformSize > 0) {
+      for (var z = 0; z < count; z += 1) sizes[z] = uniformSize
+    } else {
+      if (sc + 12 + count * 4 > stsz.end) throw previewClipError('truncated stsz')
+      for (var z2 = 0; z2 < count; z2 += 1) sizes[z2] = mp4ReadU32(b, sc + 12 + z2 * 4)
+    }
+    var stts = stMap.stts
+    var tc = stts.content
+    if (b[tc] !== 0) throw previewClipError('unsupported stts version')
+    var nt = mp4ReadU32(b, tc + 4)
+    if (tc + 8 + nt * 8 > stts.end) throw previewClipError('truncated stts')
+    var durations = []
+    for (var t = 0; t < nt; t += 1) {
+      var run = mp4ReadU32(b, tc + 8 + t * 8)
+      var delta = mp4ReadU32(b, tc + 12 + t * 8)
+      if (run > count || durations.length + run > count) throw previewClipError('bad stts count')
+      for (var k = 0; k < run; k += 1) durations.push(delta)
+    }
+    if (durations.length !== count) throw previewClipError('stts count mismatch')
+    var ctts = null
+    if (stMap.ctts) {
+      var cc = stMap.ctts.content
+      var cv = b[cc]
+      var nc = mp4ReadU32(b, cc + 4)
+      if (cv > 1 || cc + 8 + nc * 8 > stMap.ctts.end) throw previewClipError('bad ctts')
+      ctts = []
+      for (var ci = 0; ci < nc; ci += 1) {
+        var cRun = mp4ReadU32(b, cc + 8 + ci * 8)
+        var cVal = cv === 1 ? mp4ReadS32(b, cc + 12 + ci * 8) : mp4ReadU32(b, cc + 12 + ci * 8)
+        if (cRun > count || ctts.length + cRun > count) throw previewClipError('bad ctts count')
+        for (var cj = 0; cj < cRun; cj += 1) ctts.push(cVal)
+      }
+      if (ctts.length !== count) throw previewClipError('ctts count mismatch')
+    }
+    var sync = null
+    if (stMap.stss) {
+      var ss = stMap.stss.content
+      if (b[ss] !== 0) throw previewClipError('bad stss version')
+      var ns = mp4ReadU32(b, ss + 4)
+      if (ss + 8 + ns * 4 > stMap.stss.end) throw previewClipError('truncated stss')
+      sync = new Array(ns)
+      for (var si = 0; si < ns; si += 1) {
+        var syncIndex = mp4ReadU32(b, ss + 8 + si * 4) - 1
+        if (syncIndex < 0 || syncIndex >= count) throw previewClipError('bad stss index')
+        sync[si] = syncIndex
+      }
+    }
+    var sca = stMap.stsc.content
+    if (b[sca] !== 0) throw previewClipError('bad stsc version')
+    var nsc = mp4ReadU32(b, sca + 4)
+    if (sca + 8 + nsc * 12 > stMap.stsc.end || nsc < 1) throw previewClipError('truncated stsc')
+    var scFirst = new Array(nsc)
+    var scPer = new Array(nsc)
+    for (var sri = 0; sri < nsc; sri += 1) {
+      scFirst[sri] = mp4ReadU32(b, sca + 8 + sri * 12)
+      scPer[sri] = mp4ReadU32(b, sca + 12 + sri * 12)
+      if (sri > 0 && scFirst[sri] <= scFirst[sri - 1]) throw previewClipError('bad stsc order')
+      if (scPer[sri] < 1 || scPer[sri] > count) throw previewClipError('bad stsc samples per chunk')
+    }
+    var chunkOffsets
+    var chunkCount
+    if (stMap.stco) {
+      var oo = stMap.stco.content
+      chunkCount = mp4ReadU32(b, oo + 4)
+      if (oo + 8 + chunkCount * 4 > stMap.stco.end) throw previewClipError('truncated stco')
+      chunkOffsets = new Array(chunkCount)
+      for (var oi = 0; oi < chunkCount; oi += 1) chunkOffsets[oi] = mp4ReadU32(b, oo + 8 + oi * 4)
+    } else {
+      var oc = stMap.co64.content
+      chunkCount = mp4ReadU32(b, oc + 4)
+      if (oc + 8 + chunkCount * 8 > stMap.co64.end) throw previewClipError('truncated co64')
+      chunkOffsets = new Array(chunkCount)
+      for (var oj = 0; oj < chunkCount; oj += 1) chunkOffsets[oj] = mp4ReadU64(b, oc + 8 + oj * 8)
+    }
+    if (chunkCount < 1 || scFirst[0] !== 1) throw previewClipError('bad chunk table')
+    var offsets = new Array(count)
+    var k2 = 0
+    var ri = 0
+    for (var ch = 0; ch < chunkCount && k2 < count; ch += 1) {
+      while (ri + 1 < nsc && ch + 1 >= scFirst[ri + 1]) ri += 1
+      var per = scPer[ri]
+      var off = chunkOffsets[ch]
+      var guard = off
+      for (var p = 0; p < per && k2 < count; p += 1) {
+        offsets[k2] = off
+        guard += sizes[k2]
+        off = guard
+        k2 += 1
+      }
+    }
+    if (k2 !== count) throw previewClipError('incomplete chunk table')
+    var editMedia = mp4ReadEditList(b, tkMap)
+    var rawPts = new Array(count)
+    var ptsSec = new Array(count)
+    var dts = 0
+    for (var di = 0; di < count; di += 1) {
+      var rawPtsVal = dts + (ctts ? ctts[di] : 0)
+      rawPts[di] = rawPtsVal
+      ptsSec[di] = (rawPtsVal - editMedia) / localTrak.timescale
+      var so = offsets[di]
+      var su = sizes[di]
+      if (!(so >= 0) || !(su >= 0) || so + su > total) throw previewClipError('sample outside file')
+      dts += durations[di]
+    }
+    localTrak.sampleCount = count
+    localTrak.sizes = sizes
+    localTrak.durations = durations
+    localTrak.ctts = ctts
+    localTrak.rawPts = rawPts
+    localTrak.ptsSec = ptsSec
+    localTrak.offsets = offsets
+    localTrak.sync = sync
+    localTrak.editMedia = editMedia
+    localTrak.tkhdRaw = tkMap.tkhd
+    localTrak.trakRaw = trak
+    return localTrak
+  }
+  function mp4ParseMoov(b, moovBox, ftypBox, total) {
+    var moov = mp4ParseBoxes(b, moovBox.content, moovBox.end)
+    var mh = null
+    var traks = []
+    for (var i = 0; i < moov.length; i += 1) {
+      if (moov[i].type === 'mvhd') mh = moov[i]
+      else if (moov[i].type === 'trak') traks.push(moov[i])
+      else if (moov[i].type === 'mvex') throw previewClipError('fragmented mp4')
+    }
+    if (!mh || !traks.length) throw previewClipError('missing movie header')
+    var mc = mh.content
+    var mv = b[mc]
+    if (mv > 1 || (mv === 1 ? mc + 32 : mc + 20) > mh.end) throw previewClipError('unsupported mvhd')
+    var movieScale = mp4ReadU32(b, mc + (mv === 1 ? 20 : 12))
+    var movieDuration = mv === 1 ? mp4ReadU64(b, mc + 24) : mp4ReadU32(b, mc + 16)
+    if (!(movieScale > 0) || !(movieDuration > 0)) throw previewClipError('bad movie duration')
+    var tracks = []
+    var video = null
+    var audio = null
+    for (var ti = 0; ti < traks.length; ti += 1) {
+      var tr = mp4ParseTrack(b, traks[ti], total)
+      if (!tr) continue
+      tracks.push(tr)
+      if (tr.isVideo && !video) video = tr
+      if (tr.isAudio && !audio) audio = tr
+    }
+    if (!video || !video.sync || !video.sync.length) throw previewClipError('no video keyframe index')
+    if (!audio) throw previewClipError('no matching audio track')
+    for (var x = 0; x < tracks.length; x += 1) delete tracks[x].trakRaw
+    return {
+      movieScale: movieScale,
+      movieDuration: movieDuration,
+      movieDurationSec: movieDuration / movieScale,
+      total: total,
+      ftypBytes: mp4CopyBytes(b, ftypBox.start, ftypBox.end),
+      mvhdBytes: mp4CopyBytes(b, mh.start, mh.end),
+      tracks: tracks,
+      video: video,
+      audio: audio,
+    }
+  }
+  /**
+   * 只需平台预览流起始部分的字节：ftyp 后紧跟完整 moov 即能建样本索引。
+   * 需要扩充时返回 needMore/needEnd；不支持的封装抛带 clipFallback 标记的错误。
+   */
+  function mp4InspectHeader(bytes, total) {
+    var pos = 0
+    var ftyp = null
+    var moov = null
+    while (pos + 8 <= bytes.length) {
+      var size = mp4ReadU32(bytes, pos)
+      var header = 8
+      var type = mp4TypeAt(bytes, pos + 4)
+      if (size === 1) {
+        if (pos + 16 > bytes.length) return { needMore: true, needEnd: pos + 16 }
+        header = 16
+        size = mp4ReadU64(bytes, pos + 8)
+      } else if (size === 0) {
+        if (type === 'moov') throw previewClipError('to-end moov unsupported')
+        size = total - pos
+      }
+      if (size < header || pos + size > total) throw previewClipError('top box exceeds file')
+      if (type === 'mdat' && !moov) throw previewClipError('moov after mdat')
+      if (type === 'moov') {
+        if (!ftyp) throw previewClipError('missing ftyp before moov')
+        if (pos + size > bytes.length) return { needMore: true, needEnd: pos + size }
+        moov = { start: pos, size: size, header: header, content: pos + header, end: pos + size }
+        break
+      }
+      if (type === 'ftyp' && !ftyp) ftyp = { start: pos, size: size, header: header, content: pos + header, end: pos + size }
+      if (pos + size > bytes.length) return { needMore: true, needEnd: pos + size }
+      pos += size
+    }
+    if (!moov) return { needMore: true, needEnd: Math.min(total, bytes.length + 8) }
+    return { info: mp4ParseMoov(bytes, moov, ftyp, total) }
+  }
+  /**
+   * 选目标所在关键帧为起点；窗口止于之后第一个关键帧（或视频末尾）。
+   * 音频取从覆盖起点的那一帧起、到窗口止点之前的所有样本。
+   */
+  function mp4PlanPreviewClip(info, targetSec, windowSec) {
+    var v = info.video
+    var a = info.audio
+    if (!v || !a || !v.sync || !v.sync.length) throw previewClipError('no seekable keyframes')
+    var sourceDuration = info.movieDuration / info.movieScale
+    var wantWindow = Number(windowSec) > 0 ? Number(windowSec) : 30
+    var target = Number(targetSec)
+    if (!isFinite(target)) target = 0
+    target = Math.max(0, Math.min(target, Math.max(0, sourceDuration - 0.001)))
+    var best = -1
+    var bestPts = -Infinity
+    var earliest = -1
+    var earliestPts = Infinity
+    for (var i = 0; i < v.sync.length; i += 1) {
+      var s = v.sync[i]
+      var ps = v.ptsSec[s]
+      if (!isFinite(ps)) continue
+      if (ps < earliestPts) {
+        earliestPts = ps
+        earliest = s
+      }
+      if (ps <= target + 0.0001 && ps > bestPts) {
+        bestPts = ps
+        best = s
+      }
+    }
+    var startIdx = best >= 0 ? best : earliest
+    if (!(startIdx >= 0)) throw previewClipError('no keyframe')
+    var startSec = v.ptsSec[startIdx]
+    var limit = startSec + wantWindow
+    var endIdx = -1
+    var endPts = Infinity
+    for (var j = 0; j < v.sync.length; j += 1) {
+      var e = v.sync[j]
+      if (e <= startIdx) continue
+      var eps = v.ptsSec[e]
+      if (eps >= limit - 0.0001 && eps < endPts) {
+        endPts = eps
+        endIdx = e
+      }
+    }
+    var reachesEnd = endIdx < 0
+    if (reachesEnd) endIdx = v.sampleCount
+    if (!(endIdx > startIdx)) throw previewClipError('empty video window')
+    var clipLimitSec = reachesEnd ? sourceDuration : v.ptsSec[endIdx]
+    // AAC 的 23ms 帧在关键帧边界常常比视频早几毫秒开始。从“起点或其之后”的
+    // 第一帧 AAC 开始，避免负 PTS/负 ctts；舍掉的只是边界前不足一帧的音频。
+    var audioFrom = -1
+    for (var ai = 0; ai < a.sampleCount; ai += 1) {
+      if (a.ptsSec[ai] >= startSec - 0.000001) {
+        audioFrom = ai
+        break
+      }
+    }
+    if (audioFrom < 0) throw previewClipError('no audio at target')
+    var audioTo = audioFrom
+    while (audioTo < a.sampleCount && a.ptsSec[audioTo] < clipLimitSec - 0.000001) audioTo += 1
+    if (!(audioTo > audioFrom)) throw previewClipError('empty audio window')
+    var byteStart = Infinity
+    var byteEnd = 0
+    var byteCount = 0
+    var selections = [
+      { track: v, from: startIdx, to: endIdx },
+      { track: a, from: audioFrom, to: audioTo },
+    ]
+    for (var si = 0; si < selections.length; si += 1) {
+      var sel = selections[si]
+      for (var idx = sel.from; idx < sel.to; idx += 1) {
+        var off = sel.track.offsets[idx]
+        var size = sel.track.sizes[idx]
+        if (size > 0) {
+          if (off < byteStart) byteStart = off
+          if (off + size > byteEnd) byteEnd = off + size
+        }
+        byteCount += size
+      }
+    }
+    if (!(byteEnd > byteStart) || byteStart < 0 || byteEnd > info.total) throw previewClipError('bad clip byte range')
+    return {
+      video: v,
+      audio: a,
+      startIdx: startIdx,
+      endIdx: endIdx,
+      audioFrom: audioFrom,
+      audioTo: audioTo,
+      offsetSec: startSec,
+      boundarySec: reachesEnd ? 0 : clipLimitSec,
+      reachesSourceEnd: reachesEnd,
+      sourceDurationSec: sourceDuration,
+      windowSec: wantWindow,
+      targetSec: target,
+      byteStart: byteStart,
+      byteEnd: byteEnd,
+      byteCount: byteCount,
+      selections: selections,
+    }
+  }
+  function mp4Runs(values, maxRun) {
+    var runs = []
+    for (var i = 0; i < values.length; i += 1) {
+      var v = values[i]
+      if (runs.length && runs[runs.length - 1][1] === v) runs[runs.length - 1][0] += 1
+      else runs.push([1, v])
+    }
+    return runs
+  }
+  function mp4TableBytes(runs, signed) {
+    var parts = [mp4U32Bytes(runs.length)]
+    var pair = new Uint8Array(8)
+    for (var i = 0; i < runs.length; i += 1) {
+      mp4WriteU32(pair, 0, runs[i][0])
+      var val = runs[i][1]
+      mp4WriteU32(pair, 4, signed ? (val < 0 ? val + 4294967296 : val) : val)
+      parts.push(mp4CopyBytes(pair, 0, 8))
+    }
+    return mp4JoinBytes(parts)
+  }
+  function mp4CopyPatchDuration(bytes, version, v0Offset, v1Offset, value) {
+    if (version === 1) mp4WriteU64(bytes, v1Offset, value)
+    else if (value <= 4294967295) mp4WriteU32(bytes, v0Offset, value)
+    else throw previewClipError('duration overflow')
+  }
+  /**
+   * 读取选中样本（由调用方提供原始字节切片），按新 stsc/stco 生成可独立播放的小 MP4。
+   * 所有时间归一到片段起点；视频 composition offsets 保留重排，但不保留原来的 edit list。
+   */
+  function mp4BuildPreviewClip(info, plan, readData) {
+    if (!info || !plan || typeof readData !== 'function') throw previewClipError('bad clip arguments')
+    var movieScale = info.movieScale
+    var maxMovieEnd = 0
+    var built = []
+    for (var s = 0; s < plan.selections.length; s += 1) {
+      var sel = plan.selections[s]
+      var tr = sel.track
+      var ids = []
+      var sizes = []
+      var durations = []
+      var cttsDelta = []
+      var localOffsets = []
+      var dataParts = []
+      var local = 0
+      var rawBase = tr.rawPts[sel.from]
+      var cttsBase = tr.ctts ? tr.ctts[sel.from] : 0
+      var hasCttsDelta = false
+      for (var idx = sel.from; idx < sel.to; idx += 1) {
+        ids.push(idx)
+        var size = tr.sizes[idx]
+        sizes.push(size)
+        durations.push(tr.durations[idx])
+        localOffsets.push(local)
+        var rawRel = tr.rawPts[idx] - rawBase
+        var delta = tr.ctts ? tr.ctts[idx] - cttsBase : 0
+        cttsDelta.push(delta)
+        if (delta !== 0) hasCttsDelta = true
+        if (size > 0) {
+          var part = readData(tr.offsets[idx], size)
+          if (!part || part.length !== size) throw previewClipError('clip data slice mismatch')
+          dataParts.push(part)
+        }
+        local += size
+      }
+      var endTicks = 0
+      for (var q = 0; q < ids.length; q += 1) {
+        var endOne = tr.rawPts[ids[q]] - rawBase + durations[q]
+        if (endOne > endTicks) endTicks = endOne
+      }
+      if (!(endTicks > 0)) throw previewClipError('zero track duration')
+      var trackMovieDuration = Math.round((endTicks / tr.timescale) * movieScale)
+      if (trackMovieDuration > maxMovieEnd) maxMovieEnd = trackMovieDuration
+      built.push({
+        track: tr,
+        ids: ids,
+        sizes: sizes,
+        durations: durations,
+        cttsDelta: cttsDelta,
+        hasCttsDelta: hasCttsDelta,
+        localOffsets: localOffsets,
+        dataParts: dataParts,
+        localSize: local,
+        endTicks: endTicks,
+        trackMovieDuration: trackMovieDuration,
+      })
+    }
+    if (!(maxMovieEnd > 0)) throw previewClipError('empty movie duration')
+    var trackBoxes = []
+    for (var bi = 0; bi < built.length; bi += 1) {
+      var bt = built[bi]
+      var t = bt.track
+      var stsd = mp4CopyBytes(t.stsdBytes, 0, t.stsdBytes.length)
+      var stts = mp4MakeFull('stts', 0, [mp4TableBytes(mp4Runs(bt.durations), false)])
+      var children = [stsd, stts]
+      if (bt.hasCttsDelta) {
+        var neg = false
+        for (var ni = 0; ni < bt.cttsDelta.length; ni += 1) if (bt.cttsDelta[ni] < 0) neg = true
+        children.push(mp4MakeFull('ctts', neg ? 1 : 0, [mp4TableBytes(mp4Runs(bt.cttsDelta), neg)]))
+      }
+      if (t.sync) {
+        var relSync = []
+        for (var sy = bt.ids[0]; sy <= bt.ids[bt.ids.length - 1]; sy += 1) {
+          // sync 是升序的小数组；用指针避免每个样本都二分查找
+        }
+        var pivot = 0
+        for (var sj = 0; sj < t.sync.length; sj += 1) {
+          var sidx = t.sync[sj]
+          if (sidx < bt.ids[0]) continue
+          if (sidx > bt.ids[bt.ids.length - 1]) break
+          relSync.push(sidx - bt.ids[0] + 1)
+        }
+        if (!relSync.length) throw previewClipError('video window has no sync sample')
+        var syncParts = [mp4U32Bytes(relSync.length)]
+        for (var sr = 0; sr < relSync.length; sr += 1) syncParts.push(mp4U32Bytes(relSync[sr]))
+        children.push(mp4MakeFull('stss', 0, syncParts))
+      }
+      children.push(mp4MakeFull('stsc', 0, [mp4U32Bytes(1), mp4U32Bytes(1), mp4U32Bytes(1), mp4U32Bytes(1)]))
+      var stszParts = [mp4U32Bytes(0), mp4U32Bytes(bt.ids.length)]
+      for (var sz = 0; sz < bt.sizes.length; sz += 1) stszParts.push(mp4U32Bytes(bt.sizes[sz]))
+      children.push(mp4MakeFull('stsz', 0, stszParts))
+      var stcoParts = [mp4U32Bytes(bt.ids.length)]
+      for (var co = 0; co < bt.ids.length; co += 1) stcoParts.push(mp4U32Bytes(0))
+      children.push(mp4MakeFull('stco', 0, stcoParts))
+      var stbl = mp4MakeBox('stbl', children)
+      var minf = mp4MakeBox('minf', [mp4CopyBytes(t.minfPrefix, 0, t.minfPrefix.length), stbl])
+      var mdhd = mp4CopyBytes(t.mdhdBytes, 0, t.mdhdBytes.length)
+      mp4CopyPatchDuration(mdhd, mdhd[8], 24, 32, bt.endTicks)
+      var hdlr = mp4CopyBytes(t.hdlrBytes, 0, t.hdlrBytes.length)
+      var mdia = mp4MakeBox('mdia', [mdhd, hdlr, minf])
+      var tkhd = mp4CopyBytes(t.tkhdBytes, 0, t.tkhdBytes.length)
+      mp4CopyPatchDuration(tkhd, tkhd[8], 28, 36, bt.trackMovieDuration)
+      trackBoxes.push(mp4MakeBox('trak', [tkhd, mdia]))
+    }
+    var mvhd = mp4CopyBytes(info.mvhdBytes, 0, info.mvhdBytes.length)
+    mp4CopyPatchDuration(mvhd, mvhd[8], 24, 32, maxMovieEnd)
+    var moov = mp4MakeBox('moov', [mvhd].concat(trackBoxes))
+    var ftyp = mp4CopyBytes(info.ftypBytes, 0, info.ftypBytes.length)
+    var dataStart = ftyp.length + moov.length + 8
+    // 数据按轨顺序拼放：先 video 的全部样本，再 audio。
+    var payloadBase = dataStart
+    for (var pi = 0; pi < built.length; pi += 1) {
+      built[pi].payloadStart = payloadBase
+      payloadBase += built[pi].localSize
+    }
+    var traks = []
+    var moovKids = mp4ParseBoxes(moov, 8, moov.length)
+    for (var mk = 0; mk < moovKids.length; mk += 1) if (moovKids[mk].type === 'trak') traks.push(moovKids[mk])
+    if (traks.length !== built.length) throw previewClipError('track box count mismatch')
+    for (var pb = 0; pb < built.length; pb += 1) {
+      var btrack = built[pb]
+      var tm = mp4BoxMap(moov, traks[pb])
+      if (!tm.mdia) throw previewClipError('missing new mdia')
+      var mm = mp4BoxMap(moov, tm.mdia)
+      if (!mm.minf) throw previewClipError('missing new minf')
+      var mf = mp4BoxMap(moov, mm.minf)
+      if (!mf.stbl) throw previewClipError('missing new stbl')
+      var sb = mp4BoxMap(moov, mf.stbl)
+      if (!sb.stco) throw previewClipError('missing new stco')
+      var oc = sb.stco.content
+      if (mp4ReadU32(moov, oc + 4) !== btrack.localOffsets.length) throw previewClipError('stco count mismatch')
+      for (var oi = 0; oi < btrack.localOffsets.length; oi += 1) {
+        var absOff = btrack.payloadStart + btrack.localOffsets[oi]
+        if (absOff > 4294967295) throw previewClipError('clip offset overflow')
+        mp4WriteU32(moov, oc + 8 + oi * 4, absOff)
+      }
+    }
+    var totalPayload = payloadBase - dataStart
+    var out = new Uint8Array(dataStart + totalPayload)
+    var pos = 0
+    out.set(ftyp, pos)
+    pos += ftyp.length
+    out.set(moov, pos)
+    pos += moov.length
+    mp4WriteU32(out, pos, totalPayload + 8)
+    for (var mi = 0; mi < 4; mi += 1) out[pos + 4 + mi] = 'mdat'.charCodeAt(mi)
+    pos += 8
+    for (var dp = 0; dp < built.length; dp += 1) {
+      for (var di = 0; di < built[dp].dataParts.length; di += 1) {
+        out.set(built[dp].dataParts[di], pos)
+        pos += built[dp].dataParts[di].length
+      }
+    }
+    if (pos !== out.length) throw previewClipError('clip assembly size mismatch')
+    var nativeDuration = maxMovieEnd / movieScale
+    return {
+      bytes: out,
+      offsetSec: plan.offsetSec,
+      nativeDuration: nativeDuration,
+      sourceDuration: plan.sourceDurationSec,
+      reachesSourceEnd: plan.reachesSourceEnd === true,
+      nextTarget: plan.reachesSourceEnd ? 0 : plan.boundarySec,
+      durationSec: nativeDuration,
+      payloadBytes: totalPayload,
+    }
+  }
+
+  function revokeBlobSeek() {
+    // 预览局部窗口也有自己的 blob: 资源和预取任务，必须先中止、释放。
+    previewJobToken += 1
+    if (previewClipCtrl) {
+      try {
+        previewClipCtrl.abort()
+      } catch (ePreview) {
+        /* ignore */
+      }
+      previewClipCtrl = null
+    }
+    if (previewIndexCache && previewIndexCache.ctrl) {
+      try {
+        previewIndexCache.ctrl.abort()
+      } catch (eIndex) {
+        /* ignore */
+      }
+    }
+    previewIndexCache = null
+    previewClipBusy = false
+    previewClipWanted = null
+    previewClipAutoPlay = null
+    previewClipIsResume = false
+    previewClipFallbackBusy = false
+    previewClipFallbackNote = ''
+    previewSourceDuration = 0
+    clearPreviewClip()
+    previewBufferRetryAt = 0
+    if (blobSeekCtrl) {
+      try {
+        blobSeekCtrl.abort()
+      } catch (e) {
+        /* ignore */
+      }
+      blobSeekCtrl = null
+    }
+    blobSeekPromise = null
+    blobSeekWanted = null
+    blobSeekAutoPlay = null
+    blobSeekPct = 0
+    blobSeekBusy = false
+    if (blobSeekUrl) {
+      try {
+        if (global.URL && typeof global.URL.revokeObjectURL === 'function') global.URL.revokeObjectURL(blobSeekUrl)
+      } catch (e) {
+        /* ignore */
+      }
+      blobSeekUrl = ''
+    }
+  }
+
+  function blobSeekStatusText() {
+    return blobSeekPct > 0
+      ? '片段缓存中 ' + blobSeekPct + '%…（完成后自动跳转）'
       : '正在缓存片段，完成后会自动跳转…'
   }
 
-  /** 把已缓存好的 Blob 换成视频源，并跳到目标时间（播放状态保持）。 */
-  function activatePgcBlob(url, target) {
+  // ── 预览局部片段：取索引 + 目标附近范围，不在拖动时预先下载整片 ──
+  function canPreviewFastClip() {
+    return !!(
+      canBlobSeek() &&
+      isPreviewSingle(st.current) &&
+      typeof global.fetch === 'function' &&
+      typeof global.Blob === 'function'
+    )
+  }
+  /** 是否应走局部窗口：支持且尚未进入整段后备（已降级或已有整段 Blob 时优先用整段）。 */
+  function shouldTryPreviewClip() {
+    return canPreviewFastClip() && !previewClipFallbackBusy && !blobSeekUrl && !blobSeekPromise
+  }
+  function previewIndexUnsupported() {
+    return !!(previewIndexCache && previewIndexCache.unsupported && previewIndexCache.src === st.srcRel)
+  }
+  function previewAbortError() {
+    var e = new Error('preview job superseded')
+    e.name = 'AbortError'
+    e.previewAbort = true
+    return e
+  }
+  function previewRangeUrl(src, start, end) {
+    return src + (src.indexOf('?') >= 0 ? '&' : '?') + '_br=' + start + '-' + end
+  }
+  /**
+   * 有界范围读取：只接受 206 且 Content-Range 与请求一致，返回实际范围和总字节数。
+   * dsh-app 转发层会吞 Range 头，所以范围同时放进 _br 查询（宿主两处都认）。
+   */
+  function previewFetchRange(src, start, wantEnd, ctrl, markTimeout) {
+    return global
+      .fetch(previewRangeUrl(src, start, wantEnd), { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined })
+      .then(function (res) {
+        if (!res || res.status !== 206) {
+          try {
+            if (res && res.body && typeof res.body.cancel === 'function') res.body.cancel()
+          } catch (e) {
+            /* ignore */
+          }
+          throw new Error('preview range http ' + (res && res.status))
+        }
+        var cr = ''
+        try {
+          cr = String((res.headers && res.headers.get && res.headers.get('content-range')) || '')
+        } catch (e2) {
+          cr = ''
+        }
+        var m = /^bytes\s+(\d+)-(\d+)\/(\d+)\s*$/i.exec(cr)
+        if (!m) throw new Error('preview range missing Content-Range')
+        var aStart = Number(m[1])
+        var aEnd = Number(m[2])
+        var total = Number(m[3])
+        if (aStart !== start || aEnd < aStart || aEnd > wantEnd || aEnd >= total) throw new Error('preview range mismatch')
+        return res.arrayBuffer().then(function (buf) {
+          var bytes = new Uint8Array(buf)
+          if (bytes.length !== aEnd - aStart + 1) throw new Error('preview range short read')
+          return { bytes: bytes, start: aStart, end: aEnd, total: total }
+        })
+      })
+      .catch(function (err) {
+        if (markTimeout && markTimeout.timedOut === true && err && err.name === 'AbortError') {
+          var to = new Error('preview range timeout')
+          to.name = 'TimeoutError'
+          throw to
+        }
+        throw err
+      })
+  }
+  /** 只读预览流的 ftyp+moov；得到样本索引后整个任务共用，不必每次拖动重读。 */
+  function previewLoadIndex(src) {
+    var old = previewIndexCache
+    if (old && old.src === src) {
+      if (old.info) return Promise.resolve(old.info)
+      if (old.unsupported) return Promise.reject(previewClipError(old.reason || 'unsupported preview format'))
+      if (old.promise) return old.promise
+    }
+    if (old && old.ctrl) {
+      try {
+        old.ctrl.abort()
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    var cache = { src: src, ctrl: null, promise: null, info: null, unsupported: false, reason: '' }
+    var ctrl = null
+    try {
+      if (typeof global.AbortController === 'function') ctrl = new global.AbortController()
+    } catch (e2) {
+      ctrl = null
+    }
+    cache.ctrl = ctrl
+    previewIndexCache = cache
+    var mark = { timedOut: false }
+    var timer = null
+    if (ctrl) {
+      timer = global.setTimeout(function () {
+        mark.timedOut = true
+        try {
+          ctrl.abort()
+        } catch (e3) {
+          /* ignore */
+        }
+      }, 25000)
+    }
+    var work = previewFetchRange(src, 0, Math.min(PREVIEW_HEADER_INIT - 1, 4294967295), ctrl, mark).then(function (first) {
+      var total = first.total
+      if (!(total > 0) || !(first.bytes.length > 0)) throw new Error('empty preview source')
+      var bytes = first.bytes
+      var attempts = 0
+      function advance() {
+        var inspected = mp4InspectHeader(bytes, total)
+        if (inspected.info) return inspected.info
+        if (attempts >= 3 || inspected.needEnd > total || inspected.needEnd > PREVIEW_HEADER_MAX) {
+          throw previewClipError('preview index too large or unsupported')
+        }
+        var need = Math.max(inspected.needEnd, bytes.length + 8)
+        if (need > total) need = total
+        if (need <= bytes.length) throw previewClipError('preview index cannot advance')
+        attempts += 1
+        return previewFetchRange(src, bytes.length, need - 1, ctrl, mark).then(function (next) {
+          if (next.total !== total) throw new Error('preview file size changed')
+          var merged = new Uint8Array(bytes.length + next.bytes.length)
+          merged.set(bytes, 0)
+          merged.set(next.bytes, bytes.length)
+          bytes = merged
+          return advance()
+        })
+      }
+      return advance()
+    })
+    cache.promise = work.then(
+      function (info) {
+        if (timer !== null) global.clearTimeout(timer)
+        if (previewIndexCache === cache) cache.ctrl = null
+        cache.info = info
+        cache.promise = null
+        return info
+      },
+      function (err) {
+        if (timer !== null) global.clearTimeout(timer)
+        if (previewIndexCache === cache) {
+          cache.ctrl = null
+          cache.promise = null
+          if (err && err.clipFallback && !err.previewAbort) {
+            cache.unsupported = true
+            cache.reason = err.message || 'unsupported preview format'
+          }
+        }
+        throw err
+      },
+    )
+    return cache.promise
+  }
+  /** 读取并组装目标附近窗口；只使用当前 src 和内存中的字节，不接触账号/宿主状态。 */
+  function buildPreviewClipBytes(info, target, windowSec, ctrlArg, skipAbortRefChange) {
+    var plan = mp4PlanPreviewClip(info, target, windowSec || previewClipWindow)
+    if (plan.byteEnd - plan.byteStart > 32 * 1024 * 1024) throw previewClipError('clip range too large')
+    var ctrl = ctrlArg !== undefined ? ctrlArg : previewClipCtrl
+    var mark = { timedOut: false }
+    var timer = null
+    if (ctrl) {
+      timer = global.setTimeout(function () {
+        mark.timedOut = true
+        try {
+          ctrl.abort()
+        } catch (e) {
+          /* ignore */
+        }
+      }, 22000)
+    }
+    var promise = previewFetchRange(st.srcRel, plan.byteStart, plan.byteEnd - 1, ctrl, mark).then(function (got) {
+      if (timer !== null) global.clearTimeout(timer)
+      if (got.total !== info.total) throw new Error('preview file size changed')
+      var expected = plan.byteEnd - plan.byteStart
+      if (got.bytes.length !== expected) throw new Error('preview clip data short read')
+      var clip = mp4BuildPreviewClip(info, plan, function (off, size) {
+        var rel = off - plan.byteStart
+        if (rel < 0 || rel + size > got.bytes.length) throw previewClipError('clip sample outside fetched range')
+        return got.bytes.subarray(rel, rel + size)
+      })
+      clip.bytesFetched = expected
+      return clip
+    })
+    promise.catch(function () {
+      if (timer !== null) global.clearTimeout(timer)
+    })
+    return promise
+  }
+  /** 取数队列只属于当前预览窗口：撤销/换窗/换片时必须中止后台取数并释放已预取 blob。 */
+  function dropPreviewBufferQueue() {
+    previewContinueWaiting = false
+    previewBufferInflightBytes = 0
+    previewBufferRetryAt = 0
+    previewDiag.bufferError = ''
+    previewBufferEpoch += 1
+    if (previewBufferCtrl) {
+      try {
+        previewBufferCtrl.abort()
+      } catch (eBufferAbort) {
+        /* ignore */
+      }
+      previewBufferCtrl = null
+    }
+    for (var qbi = 0; qbi < previewClipQueue.length; qbi += 1) {
+      var qb = previewClipQueue[qbi]
+      if (qb && qb.url) {
+        try {
+          if (global.URL && typeof global.URL.revokeObjectURL === 'function') global.URL.revokeObjectURL(qb.url)
+        } catch (eBufferRevoke) {
+          /* ignore */
+        }
+      }
+    }
+    previewClipQueue = []
+  }
+  function clearPreviewClip() {
+    dropPreviewBufferQueue()
+    if (previewClip && previewClip.url) {
+      try {
+        if (global.URL && typeof global.URL.revokeObjectURL === 'function') global.URL.revokeObjectURL(previewClip.url)
+      } catch (e1) {
+        /* ignore */
+      }
+    }
+    previewClip = null
+    previewPendingLogical = null
+    previewClockRunning = false
+    previewSeekPending = false
+    previewClockAt = 0
+    previewClockPerf = 0
+  }
+  /** 队列里是否已经备到给定逻辑秒：等待续播时用它判断该立即接窗还是短暂等待后台。 */
+  function previewBufferCovers(sec) {
+    if (!previewClip) return false
+    var want = Number(sec) || 0
+    var headEnd = previewClip.reachesSourceEnd ? previewClip.offsetSec + previewClip.nativeDuration : previewClip.nextTarget
+    if (headEnd > 0 && headEnd >= want) return true
+    for (var cbi = 0; cbi < previewClipQueue.length; cbi += 1) {
+      var cm = previewClipQueue[cbi].clip
+      var ce = cm.reachesSourceEnd ? cm.offsetSec + cm.nativeDuration : cm.nextTarget
+      if (ce > 0 && ce >= want) return true
+    }
+    return false
+  }
+  function previewClipFromBuild(clip, target) {
+    previewSourceDuration = Number(clip.sourceDuration) || 0
+    return {
+      url: '',
+      offsetSec: clip.offsetSec,
+      nativeDuration: clip.nativeDuration,
+      sourceDuration: clip.sourceDuration,
+      durationSec: clip.durationSec,
+      reachesSourceEnd: clip.reachesSourceEnd === true,
+      nextTarget: clip.reachesSourceEnd ? 0 : Number(clip.nextTarget) || 0,
+      targetSec: Number(target) || 0,
+      bytes: Number(clip.bytes && clip.bytes.length) || 0,
+    }
+  }
+  function activatePreviewClip(url, clipMeta, autoPlay, isResume, target, keepBuffer, kind) {
+    var silentContinue = kind === 'local-continue'
     if (video === null || !st.current) return
+    var oldClip = previewClip
+    // 正常连播/窗内切回队列中的后续窗口时保留已取的数据；任意新拖动（keepBuffer=false）
+    // 已改变位置，旧队列不再连续，必须先撤掉（以及中止其后台取数）。
+    if (keepBuffer !== true) dropPreviewBufferQueue()
+    // 无论是否保留队列，旧的在途预取都不能在元数据落位后再把旧目标写进队列。
+    if (previewBufferCtrl) {
+      previewBufferEpoch += 1
+      try {
+        previewBufferCtrl.abort()
+      } catch (eHoldCtrl) {
+        /* ignore */
+      }
+      previewBufferCtrl = null
+    }
+    previewClip = {
+      url: url,
+      offsetSec: clipMeta.offsetSec,
+      nativeDuration: clipMeta.nativeDuration,
+      sourceDuration: clipMeta.sourceDuration,
+      durationSec: clipMeta.durationSec,
+      reachesSourceEnd: clipMeta.reachesSourceEnd === true,
+      nextTarget: clipMeta.reachesSourceEnd ? 0 : Number(clipMeta.nextTarget) || 0,
+      targetSec: Number(target) || clipMeta.offsetSec,
+    }
+    if (oldClip && oldClip.url && oldClip.url !== url) {
+      try {
+        if (global.URL && typeof global.URL.revokeObjectURL === 'function') global.URL.revokeObjectURL(oldClip.url)
+      } catch (e2) {
+        /* ignore */
+      }
+    }
+    var want = Math.max(0, Number(target) || 0)
+    var localWant = Math.max(0, Math.min(want - previewClip.offsetSec, Math.max(0, previewClip.nativeDuration - 0.05)))
+    previewSeekPending = localWant > 0.01
+    previewPendingLogical = want
+    previewContinueWaiting = false
+    previewClockAt = localWant
+    previewClockPerf = dmPerfNow()
+    previewClockRunning = false
+    endHandled = false
+    switchingSrc = true
+    var applied = false
+    var apply = function () {
+      if (applied) return
+      applied = true
+      try {
+        video.removeEventListener('loadedmetadata', apply)
+      } catch (e3) {
+        /* ignore */
+      }
+      if (!previewClip || previewClip.url !== url) return
+      try {
+        video.currentTime = localWant
+        previewClockAt = localWant
+        previewClockPerf = dmPerfNow()
+        if (isResume && want > 2) st.resumeTarget = want
+        if (st.pendingSeek !== null && isResume) st.pendingSeek = null
+      } catch (e4) {
+        /* ignore */
+      }
+      switchingSrc = false
+      previewPendingLogical = null
+      var playNow = previewClipAutoPlay !== null ? previewClipAutoPlay === true : autoPlay === true
+      previewClipAutoPlay = null
+      if (previewClipBusy || previewClipWanted !== null) {
+        // 正在取另一个窗口：别让旧窗口的 loadedmetadata 覆盖新目标。
+        try {
+          video.pause()
+        } catch (e5) {
+          /* ignore */
+        }
+        return
+      }
+      previewClockRunning = !previewSeekPending && playNow
+      if (playNow) tryPlay(!st.muted)
+      else {
+        st.playing = false
+        try {
+          video.pause()
+        } catch (e6) {
+          /* ignore */
+        }
+        syncButtons()
+      }
+      // 后台本地缓冲自动接下一小窗不弹「已跳到」状态，免得每 30 秒闪一次；
+      // 只有用户主动拖动/续播/循环才显示落位反馈。
+      if (!silentContinue) {
+        if (isResume) {
+          setStatus(
+            (playNow ? '已恢复播放位置 ' : '已恢复到 ') + formatTime(want) + '（' + (playNow ? '' : '点播放继续；') +
+              '只读取了目标附近的一小段，可直接播放和拖动）',
+            'ok',
+          )
+        } else if (want <= 0.01) {
+          setStatus('已回到预览片段开头（只读取了附近片段，可继续拖动）', 'ok')
+        } else {
+          setStatus('已跳到 ' + formatTime(want) + '（只读取了附近片段，现在可以继续拖动）', 'ok')
+        }
+      }
+      updateProgressUi()
+      // 落位后立刻续取：不依赖下一次 timeupdate 才把缓冲队列填起来。
+      maybePrefetchPreviewNext()
+      syncButtons()
+      persist()
+    }
+    try {
+      video.addEventListener('loadedmetadata', apply)
+      video.loop = false // 局部窗口结束要由处理函数接下一窗，不能原生循环 30 秒
+      video.setAttribute('data-fit', st.fit === 'cover' ? 'cover' : 'width')
+      try {
+        video.playbackRate = st.rate
+      } catch (e7) {
+        /* ignore */
+      }
+      video.src = url
+      video.load && video.load()
+    } catch (e8) {
+      apply()
+    }
+    global.setTimeout(apply, 1500)
+  }
+  function requestPreviewClip(target, autoPlay, isResume, kind) {
+    var want = Math.max(0, Number(target) || 0)
+    // 新目标与旧队列不连续（或是首次进入）：丢弃队列及进行中的预取，避免旧位置晚到混入。
+    dropPreviewBufferQueue()
+    previewBufferRetryAt = 0
+    previewDiag.bufferError = ''
+    previewJobToken += 1
+    previewClipWanted = { target: want, autoPlay: autoPlay === true, isResume: isResume === true, kind: kind || 'seek' }
+    previewClipAutoPlay = autoPlay === true
+    previewClipIsResume = isResume === true
+    previewPendingLogical = want
+    if (video !== null) {
+      // 在取新窗口时暂停旧窗口/仍在从 0 播放的代理源：否则等待期间还会继续出旧位置
+      // 的画面或音频，甚至先播到窗口尾。取到后按 autoPlay 的意图恢复播放。
+      try {
+        video.pause()
+      } catch (ePause) {
+        /* ignore */
+      }
+    }
+    if (isResume) {
+      setStatus('正在恢复上次的播放位置 ' + formatTime(want) + '（只取附近片段，不必等整段缓存）…', '')
+    } else if (kind === 'continue') {
+      setStatus('正在衔接下一小段预览画面（只取下一段，不必等整片）…', '')
+    } else if (kind === 'loop') {
+      setStatus('正在从头继续循环预览（只取开头附近片段）…', '')
+    } else {
+      setStatus('正在读取 ' + formatTime(want) + ' 附近片段（只取需要的部分，不必等整片下载）…', '')
+    }
+    if (previewClipBusy) {
+      // 最新一次拖动/恢复优先：中止上一个取数任务，只保留最后一个目标。
+      if (previewClipCtrl) {
+        try {
+          previewClipCtrl.abort()
+        } catch (e) {
+          /* ignore */
+        }
+      }
+      previewClipCtrl = null
+      previewClipBusy = false
+    }
+    runPreviewClipJob()
+    return true
+  }
+  function runPreviewClipJob() {
+    var wanted = previewClipWanted
+    if (!wanted || !canPreviewFastClip()) return
+    if (previewIndexUnsupported()) {
+      previewClipWanted = null
+      previewClipAutoPlay = null
+      finishPreviewFallback(wanted, previewClipError((previewIndexCache && previewIndexCache.reason) || 'unsupported preview format'))
+      // 索引已明确不支持局部窗口：立刻进入整段缓存。上面 finishPreviewFallback
+      // 用 previewClipFallbackBusy 保护并发，不依赖 blobSeekPromise 是否已存在。
+      return
+    }
+    if (!shouldTryPreviewClip()) {
+      // 上一次小窗任务失败后整段后备已在跑（或已有整段 Blob）：新拖动/续播
+      // 不应再新建小窗任务，直接把结果目标交给正在跑的整段缓存。
+      previewClipWanted = null
+      previewClipAutoPlay = null
+      previewClipIsResume = false
+      if (blobSeekUrl) {
+        activateBlobSeek(blobSeekUrl, wanted.target)
+      } else {
+        blobSeekWanted = wanted.target
+        blobSeekAutoPlay = wanted.isResume ? wanted.autoPlay === true : null
+        st.pendingSeek = wanted.isResume ? wanted.target : st.pendingSeek
+        if (!blobSeekPromise) fetchBlobSeek().catch(noop)
+        else setStatus(blobSeekStatusText(), '')
+      }
+      return
+    }
+    previewClipBusy = true
+    var token = previewJobToken
+    var ctrl = null
+    try {
+      if (typeof global.AbortController === 'function') ctrl = new global.AbortController()
+    } catch (e) {
+      ctrl = null
+    }
+    previewClipCtrl = ctrl
+    var src = st.srcRel
+    var target = wanted.target
+    previewDiag.stage = 'index'
+    previewDiag.error = ''
+    previewLoadIndex(src)
+      .then(function (info) {
+        if (token !== previewJobToken || previewClipCtrl !== ctrl) throw previewAbortError()
+        previewSourceDuration = Number(info.movieDurationSec) || Number(previewSourceDuration) || 0
+        previewDiag.stage = 'range'
+        return buildPreviewClipBytes(info, target, previewClipWindow)
+      })
+      .then(function (clip) {
+        if (token !== previewJobToken || previewClipCtrl !== ctrl) throw previewAbortError()
+        previewDiag.stage = 'built'
+        previewDiag.error = ''
+        var blob = new global.Blob([clip.bytes], { type: 'video/mp4' })
+        var url = global.URL.createObjectURL(blob)
+        var meta = previewClipFromBuild(clip, target)
+        previewClipCtrl = null
+        previewClipBusy = false
+        previewClipWanted = null
+        previewClipFallbackBusy = false
+        previewClipFallbackNote = ''
+        var playNow = previewClipAutoPlay !== null ? previewClipAutoPlay === true : wanted.autoPlay === true
+        previewClipAutoPlay = playNow
+        previewClipIsResume = false
+        // 整段缓存可能还在后台跑（例如上一次小窗口失败后的后备）：局部窗口
+        // 已经成功就取消旧后备目标，免得整段下载完成后把画面切回旧位置/整段 Blob。
+        if (blobSeekPromise) {
+          blobSeekWanted = null
+          blobSeekAutoPlay = null
+          if (blobSeekCtrl) {
+            try {
+              blobSeekCtrl.abort()
+            } catch (eBlobAbort) {
+              /* ignore */
+            }
+          }
+          blobSeekPromise = null
+          blobSeekCtrl = null
+          blobSeekBusy = false
+          blobSeekPct = 0
+        }
+        previewBufferRetryAt = 0
+        activatePreviewClip(url, meta, playNow, wanted.isResume, target, false, wanted.kind)
+      })
+      .catch(function (err) {
+        // 已被更新的拖动/恢复/换片取代：旧任务不能清状态或触发后备下载。
+        if (token !== previewJobToken || previewClipCtrl !== ctrl) return
+        previewClipCtrl = null
+        previewClipBusy = false
+        previewDiag.error = err && err.message ? String(err.message) : String(err || '')
+        if (err && err.previewAbort) return
+        if (!previewClipWanted || !st.current || !canBlobSeek()) return
+        previewClipWanted = null
+        previewClipAutoPlay = null
+        previewClipIsResume = false
+        finishPreviewFallback(wanted, err)
+      })
+  }
+  /**
+   * 局部窗口路径不可用时的后备（旧宿主/不支持 moov 在前/样本表异常/小范围失败）：
+   * 仍回到原来的整段 Blob 缓存，不让拖动完全失效。
+   */
+  function finishPreviewFallback(wanted, err) {
+    var why = err && err.message ? err.message : String(err || '')
+    previewClipFallbackNote = why
+    previewDiag.fallback = why
+    previewDiag.stage = 'fallback'
+    previewClipFallbackBusy = true
+    dropPreviewBufferQueue()
+    previewPendingLogical = null
+    if (!st.current || !canBlobSeek() || !video) {
+      previewClipFallbackBusy = false
+      setStatus('快速拖动暂时不可用（' + why + '）', 'error')
+      return
+    }
+    if (wanted.isResume) {
+      // 旧流程：续播时不在读数据的过渡态加载代理开头，整段缓存后再直接跳到目标。
+      try {
+        video.pause()
+        video.removeAttribute('src')
+        video.removeAttribute('data-shown')
+        video.removeAttribute('data-mse')
+        video.removeAttribute('data-src')
+        video.load && video.load()
+      } catch (e) {
+        /* ignore */
+      }
+      previewClipAutoPlay = null
+      blobSeekAutoPlay = wanted.autoPlay === true
+      st.pendingSeek = wanted.target
+      blobSeekWanted = wanted.target
+      if (blobSeekUrl) {
+        // 后备已有缓存（之前小窗失败后整段已下完）：直接切回原生全时间轴 Blob。
+        blobSeekWanted = wanted.target
+        activateBlobSeek(blobSeekUrl, wanted.target)
+        return
+      }
+      setStatus('附近窗口暂时不可用，改走整段缓存恢复 ' + formatTime(wanted.target) + '（' + why + '）…', '')
+      fetchBlobSeek().catch(noop)
+      return
+    }
+    if (blobSeekUrl) {
+      // 已有整段 Blob：立刻切到它并跳目标，不再发请求。
+      activateBlobSeek(blobSeekUrl, wanted.target)
+      return
+    }
+    blobSeekWanted = wanted.target
+    setStatus('附近窗口暂时不可用，改走整段缓存（' + why + '）：' + blobSeekStatusText(), '')
+    // 整段缓存完成后会自动 activateBlobSeek(blobSeekWanted)，与旧拖动流程一致。
+    fetchBlobSeek().catch(noop)
+  }
+  function previewClipNativeRemaining() {
+    if (!previewClip || !video) return 0
+    var remaining = previewClip.offsetSec + previewClip.nativeDuration - videoTime()
+    return isFinite(remaining) ? Math.max(0, remaining) : 0
+  }
+  /**
+   * 连续本地预缓冲：不只等剩 7 秒才取下一窗，而是后台一窗接一窗取到前方约 5 分钟。
+   * 预算双上限（时长/字节/最多窗数）先到即停；只保留未来，不累积已经播过的窗。
+   * 预取失败只暂缓并重试，不影响当前/已缓冲的窗口；真正窗口尾且无可播数据时才回退。
+   */
+  function previewBufferQueuedBytes() {
+    var total = 0
+    for (var bqi = 0; bqi < previewClipQueue.length; bqi += 1) total += Number(previewClipQueue[bqi].clip.bytes) || 0
+    return total
+  }
+  function previewBufferBudgetUsed() {
+    return previewBufferQueuedBytes() + (previewBufferInflightBytes > 0 ? previewBufferInflightBytes : 0)
+  }
+  function maybePrefetchPreviewNext() {
+    if (!previewClip || !video || !canPreviewFastClip()) return
+    if (previewClipBusy || previewClipWanted !== null) return
+    if (previewIndexUnsupported()) return
+    if (previewBufferCtrl) return
+    var head = previewClipQueue.length ? previewClipQueue[previewClipQueue.length - 1].clip : previewClip
+    if (head.reachesSourceEnd || !(head.nextTarget > 0)) return
+    if (previewClipQueue.length >= PREVIEW_BUFFER_MAX_CLIPS) return
+    if (previewBufferBudgetUsed() >= PREVIEW_BUFFER_BYTE_LIMIT) return
+    if (Date.now() < previewBufferRetryAt) return
+    // 是否已备到「当前播放点 + 约5分钟」：当前窗和队列连续，因此尾窗的终界就是覆盖到的逻辑秒数。
+    var coverEnd = head.reachesSourceEnd
+      ? Math.min(head.offsetSec + head.nativeDuration, previewSourceDuration > 0 ? previewSourceDuration : Infinity)
+      : head.nextTarget
+    if (coverEnd >= videoTime() + PREVIEW_BUFFER_AHEAD_SEC - 0.05) return
+    var src = st.srcRel
+    var nextTarget = head.nextTarget
+    var epoch = previewBufferEpoch
+    var ctrl = null
+    try {
+      if (typeof global.AbortController === 'function') ctrl = new global.AbortController()
+    } catch (eBufferPC) {
+      ctrl = null
+    }
+    previewBufferCtrl = ctrl
+    previewDiag.bufferError = ''
+    previewLoadIndex(src)
+      .then(function (info) {
+        if (epoch !== previewBufferEpoch || previewBufferCtrl !== ctrl || !previewClip || !canPreviewFastClip()) throw previewAbortError()
+        // 先用样本表估算这一个完整字节范围的大小；保留余量，绝不越过预算去下载/入队。
+        var plan = mp4PlanPreviewClip(info, nextTarget, previewClipWindow)
+        var span = plan.byteEnd - plan.byteStart
+        if (span > PREVIEW_BUFFER_BYTE_LIMIT || previewBufferQueuedBytes() + span > PREVIEW_BUFFER_BYTE_LIMIT) throw new Error('buffered-ahead byte budget reached')
+        if (previewClipQueue.length >= PREVIEW_BUFFER_MAX_CLIPS) throw new Error('buffered-ahead window cap reached')
+        previewBufferInflightBytes = span
+        return buildPreviewClipBytes(info, nextTarget, previewClipWindow, ctrl)
+      })
+      .then(function (clip) {
+        if (epoch !== previewBufferEpoch || previewBufferCtrl !== ctrl || !previewClip || !canPreviewFastClip()) return
+        previewBufferCtrl = null
+        previewBufferInflightBytes = 0
+        previewBufferRetryAt = 0
+        previewDiag.bufferError = ''
+        // 在途期间前台任务可能已把目标切换走（epoch 变了）或已清空；当前轮到这里仍未失效才入队。
+        if (!clip || !(clip.bytes && clip.bytes.length)) return
+        var meta = previewClipFromBuild(clip, nextTarget)
+        var url = global.URL.createObjectURL(new global.Blob([clip.bytes], { type: 'video/mp4' }))
+        previewClipQueue.push({ url: url, clip: meta })
+        refreshPreviewBufferUi()
+        if (previewContinueWaiting) {
+          previewContinueWaiting = false
+          if (previewClip && previewClipQueue.length && st.playing === true) {
+            // 只在仍在播/刚因窗尾等待续播时自动接下一窗；用户暂停了就保留在这里。
+            // 先接上再取再下一窗，别启动一个马上又被切窗中止的预取。
+            continuePreviewClip()
+            return
+          }
+        }
+        maybePrefetchPreviewNext()
+      })
+      .catch(function (err) {
+        if (epoch !== previewBufferEpoch || previewBufferCtrl !== ctrl) return
+        previewBufferCtrl = null
+        previewBufferInflightBytes = 0
+        if (err && err.previewAbort) return
+        previewDiag.bufferError = err && err.message ? String(err.message) : String(err || '')
+        previewBufferRetryAt = Date.now() + PREVIEW_BUFFER_RETRY_MS
+        if (previewContinueWaiting) {
+          previewContinueWaiting = false
+          // 没有已备好的下一窗且当前窗已播到尾：让现有前台取窗/整段后备接手；
+          // 若仍处于本地队列有货只是后台刷失败，则完全不影响当前播放。
+          if (previewClip && st.current && st.playing === true) requestPreviewClip(previewClip.nextTarget, true, false, 'continue')
+        }
+      })
+  }
+  /** 进度条上真正可播的本地区间：当前原生小窗里浏览器已可用的部分 + 已完整取回组装的未来本地窗。 */
+  function previewPlayableBufferedRanges() {
+    if (!previewClip || video === null) return []
+    var dur = playbackDisplayDuration()
+    if (!(dur > 0)) return []
+    var out = []
+    var curStart = Math.max(0, previewClip.offsetSec)
+    var curEnd = Math.min(dur, previewClip.offsetSec + previewClip.nativeDuration)
+    if (!(curEnd > curStart)) return []
+    var nativeReadFailed = false
+    var nativeInfo = null
+    try {
+      nativeInfo = video.buffered
+    } catch (eBufferedRead) {
+      nativeReadFailed = true
+      nativeInfo = null
+    }
+    if (nativeReadFailed) {
+      return []
+    }
+    if (nativeInfo && typeof nativeInfo.length === 'number') {
+      // 真实 <video>：只算当前小窗里实际能播的原生 buffered，不把整个小窗或仍在网络取的字节算进去。
+      for (var ni = 0; ni < nativeInfo.length; ni += 1) {
+        var nStart = Math.max(0, Number(nativeInfo.start(ni)) || 0)
+        var nEnd = Math.min(previewClip.nativeDuration, Number(nativeInfo.end(ni)) || 0)
+        var mappedStart = Math.min(curEnd, Math.max(curStart, previewClip.offsetSec + nStart))
+        var mappedEnd = Math.min(curEnd, Math.max(curStart, previewClip.offsetSec + nEnd))
+        if (mappedEnd - mappedStart > 0.08) out.push([mappedStart, mappedEnd])
+      }
+    } else {
+      // 无可读 buffered 的旧元素/测试桩：当前小窗仍需视为可播，否则会把正在播放的本机窗从进度条上抹掉。
+      out.push([curStart, curEnd])
+    }
+    var expected = previewClip.reachesSourceEnd ? 0 : previewClip.nextTarget
+    for (var bri = 0; bri < previewClipQueue.length; bri += 1) {
+      var qc = previewClipQueue[bri].clip
+      if (!qc) break
+      if (!(expected > 0) || Math.abs(qc.offsetSec - expected) > 0.2) break
+      var qStart = Math.max(0, qc.offsetSec)
+      var qEnd = Math.min(dur, qc.offsetSec + qc.nativeDuration)
+      if (qEnd - qStart > 0.08) out.push([qStart, qEnd])
+      if (qc.reachesSourceEnd) break
+      expected = qc.nextTarget
+    }
+    out.sort(function (ra, rb) { return ra[0] - rb[0] })
+    var merged = []
+    for (var ri = 0; ri < out.length; ri += 1) {
+      var one = out[ri]
+      var last = merged.length ? merged[merged.length - 1] : null
+      if (last && one[0] <= last[1] + 0.08) last[1] = Math.max(last[1], one[1])
+      else merged.push([one[0], one[1]])
+    }
+    return merged
+  }
+  function refreshPreviewBufferUi() {
+    try {
+      updateProgressUi()
+    } catch (eBufUi) {
+      /* ignore */
+    }
+  }
+  /** 若目标落在一个已经在本地的后续窗口，直接切过去，无需发请求（进度条上已缓冲部分可立即跳）。 */
+  function previewQueuedSeek(want, autoPlay) {
+    if (!previewClip || !previewClipQueue.length || video === null) return false
+    var target = Number(want)
+    if (!isFinite(target)) return false
+    var found = -1
+    for (var qsi = 0; qsi < previewClipQueue.length; qsi += 1) {
+      var qm = previewClipQueue[qsi].clip
+      var qs = qm.offsetSec
+      var qe = qs + qm.nativeDuration - 0.05
+      if (target >= qs - 0.02 && target <= qe) {
+        found = qsi
+        break
+      }
+    }
+    if (found < 0) return false
+    // 跳过前面的本地小窗：它们已不连续，立即释放；后面的连续未来窗口保留。
+    for (var qi = 0; qi < found; qi += 1) {
+      var skipped = previewClipQueue[qi]
+      try {
+        if (skipped.url) global.URL.revokeObjectURL(skipped.url)
+      } catch (eSkipBuf) {
+        /* ignore */
+      }
+    }
+    var ready = previewClipQueue[found]
+    previewClipQueue = previewClipQueue.slice(found + 1)
+    previewBufferRetryAt = 0
+    previewDiag.bufferError = ''
+    previewJobToken += 1
+    previewClipAutoPlay = autoPlay === true
+    activatePreviewClip(ready.url, ready.clip, autoPlay === true, false, target, true)
+    return true
+  }
+  /** 当前窗口播到边界：先接队列里已缓存的下一窗；未就绪则等正在取的那一窗或前台补取。 */
+  function continuePreviewClip() {
+    if (!previewClip || !st.current) return false
+    if (previewClipBusy || previewClipWanted !== null) return false
+    var target = previewClip.nextTarget
+    if (!(target > 0) || previewClip.reachesSourceEnd) return false
+    var ready = previewClipQueue[0]
+    if (ready && ready.clip && Math.abs(ready.clip.offsetSec - target) <= 0.2) {
+      previewClipQueue.shift()
+      previewContinueWaiting = false
+      previewJobToken += 1
+      previewClipAutoPlay = true
+      activatePreviewClip(ready.url, ready.clip, true, false, target, true, 'local-continue')
+      return true
+    }
+    // 后台正在取它：等待同一请求完成，别再发一份重复请求。
+    if (previewBufferCtrl) {
+      previewContinueWaiting = true
+      setStatus('本地已缓冲的部分播完了，正在等下一小段（网络恢复后会自动重试）…', '')
+      return true
+    }
+    previewContinueWaiting = true
+    maybePrefetchPreviewNext()
+    if (previewBufferCtrl) return true
+    previewContinueWaiting = false
+    return requestPreviewClip(target, true, false, 'continue')
+  }
+  /** video 'ended' 入口：局部窗口尾不是整片看完，只接下一窗；到真实源末尾才走原 onEnded。 */
+  function onVideoEnded() {
+    if (previewClip && previewClipBusy) {
+      // 用户刚拖到别处，旧窗口自然播到尾了：不能被旧窗口提前标记结束，挡住新目标或真实片尾。
+      endHandled = false
+      return
+    }
+    if (previewClip && !previewClip.reachesSourceEnd && previewClip.nextTarget > 0) {
+      if (previewClipBusy || previewClipWanted !== null) {
+        // 用户已指定新位置/正在取窗：别被旧窗口的自然结束改回“下一window”。
+        try {
+          video.pause()
+        } catch (e) {
+          /* ignore */
+        }
+        return
+      }
+      st.playing = true
+      continuePreviewClip()
+      return
+    }
+    onEnded()
+  }
+
+  /** 把已缓存好的 Blob 换成视频源，并跳到目标时间（播放状态保持）。 */
+  function activateBlobSeek(url, target) {
+    if (video === null || !st.current) return
+    // 整段 Blob 走原生时间轴（0..预览流长度）；若之前在播局部窗口，先摘掉窗口时钟/资源。
+    clearPreviewClip()
+    previewSourceDuration = 0
+    previewClipFallbackBusy = false
+    previewClipFallbackNote = ''
     var want = Number(target)
     if (!isFinite(want)) want = 0
-    var wasPlaying = st.playing === true
+    // 续播（冷启动）时视频还没加载代理源，st.playing 仍是 false：由调用方传入起播意图。
+    var fromResume = blobSeekAutoPlay !== null
+    var wasPlaying = fromResume ? blobSeekAutoPlay === true : st.playing === true
     var done = false
     var apply = function () {
       if (done) return
@@ -1579,18 +3387,38 @@
       }
       try {
         var dur = isFinite(video.duration) && video.duration > 0 ? video.duration : st.duration
-        video.currentTime = Math.max(0, Math.min(want, dur || want))
+        var clampedWant = Math.max(0, Math.min(want, dur || want))
+        video.currentTime = clampedWant
+        if (clampedWant > 1) resumeTimeHint = clampedWant
+        // 只有「续播/冷启动恢复」才记录 resumeTarget（供自动跳过片头判断已越过片头）；
+        // 用户手动拖动到较后位置不算续播，不能因此免掉下一次的片头/片尾处理。
+        if (fromResume && Number(want) > 2) st.resumeTarget = Number(want)
+        // applyPendingSeek 对 blob: 源会提前返回（避免旧 MSE 元素被误灌位置），
+        // 这里的续播位置要自己消费掉，否则 pendingSeek 一直留着会挡住自动跳片头等逻辑。
+        if (st.pendingSeek !== null) {
+          st.pendingSeek = null
+        }
       } catch (e) {
         /* ignore */
       }
       switchingSrc = false
       if (wasPlaying) tryPlay(!st.muted)
-      setStatus('片段已缓存到本地，可以拖动', 'ok')
+      // 直到本地 Blob 真正落位才清掉「续播起播意图」：等待期间的状态落盘要保留进度和起播意图。
+      blobSeekAutoPlay = null
+      setStatus('片段已缓存到本地，现在可以拖动进度条、续播也不会再从头', 'ok')
       updateProgressUi()
     }
     switchingSrc = true
     try {
       video.addEventListener('loadedmetadata', apply)
+      // 整段 Blob 走原生时间轴（相对 0），循环照旧；仅局部窗口需要由 ended 接窗。
+      video.loop = !previewClip && !st.carousel && st.loop === true
+      video.setAttribute('data-fit', st.fit === 'cover' ? 'cover' : 'width')
+      try {
+        video.playbackRate = st.rate
+      } catch (e) {
+        /* ignore */
+      }
       video.src = url
       video.load && video.load()
     } catch (e) {
@@ -1600,13 +3428,14 @@
   }
 
   /**
-   * 把当前番剧单文件整段 fetch 成 Blob（带进度，单例）。试看集会在后台预取，
+   * 把当前代理单文件整段 fetch 成 Blob（带进度，单例）。番剧试看会在后台预取；
    * 用户拖动时若已缓存好就秒跳；没缓存好则显示百分比，完成后自动跳到目标。
+   * 普通视频拿到平台预览/单文件并且走相对代理时同样适用（不能只限番剧）。
    */
-  function fetchPgcBlob() {
-    if (pgcBlobUrl) return Promise.resolve(pgcBlobUrl)
-    if (pgcBlobPromise) return pgcBlobPromise
-    if (!st.current || st.current.pgc !== true || !st.srcRel) return Promise.resolve('')
+  function fetchBlobSeek() {
+    if (blobSeekUrl) return Promise.resolve(blobSeekUrl)
+    if (blobSeekPromise) return blobSeekPromise
+    if (!canBlobSeek()) return Promise.resolve('')
     if (typeof global.fetch !== 'function' || typeof global.Blob !== 'function') return Promise.resolve('')
     if (!global.URL || typeof global.URL.createObjectURL !== 'function') return Promise.resolve('')
     var src = st.srcRel
@@ -1616,9 +3445,9 @@
     } catch (e) {
       ctrl = null
     }
-    pgcBlobCtrl = ctrl
-    pgcBlobBusy = true
-    pgcBlobPct = 0
+    blobSeekCtrl = ctrl
+    blobSeekBusy = true
+    blobSeekPct = 0
     var opts = { cache: 'no-store' }
     if (ctrl) opts.signal = ctrl.signal
     var totalBytes = 0
@@ -1627,26 +3456,34 @@
       doneBytes += n
       if (totalBytes > 0) {
         var pct = Math.min(99, Math.round((doneBytes * 100) / totalBytes))
-        if (pct !== pgcBlobPct) {
-          pgcBlobPct = pct
+        if (pct !== blobSeekPct) {
+          blobSeekPct = pct
           // 只有用户已经在等拖动时才刷状态；后台预取不打扰正在播放的画面。
-          if (pgcBlobWanted !== null) setStatus(pgcBlobStatusText(), '')
+          if (blobSeekWanted !== null) setStatus(blobSeekStatusText(), '')
         }
       }
     }
     function finalize(chunks) {
-      if (!st.current || !st.current.pgc || st.srcRel !== src) return ''
+      if (!st.current || st.srcRel !== src || !canBlobSeek()) return ''
+      // 触发过真实字节返回才算缓存成功：全空数组时 Blob 是 0 字节，切过去只会播放出错。
+      if (!chunks.length || !chunks.some(function (c) { return c && c.length > 0 })) return ''
+      // 已经缓存过同一份源（例如回退/切清晰度后保留的 Blob）：直接复用，不重新创建。
+      if (blobSeekUrl != '') {
+        blobSeekPct = 100
+        blobSeekBusy = false
+        return blobSeekUrl
+      }
       var blobUrl = global.URL.createObjectURL(new global.Blob(chunks, { type: 'video/mp4' }))
-      if (pgcBlobUrl) {
+      if (blobSeekUrl) {
         try {
-          global.URL.revokeObjectURL(pgcBlobUrl)
+          global.URL.revokeObjectURL(blobSeekUrl)
         } catch (e) {
           /* ignore */
         }
       }
-      pgcBlobUrl = blobUrl
-      pgcBlobPct = 100
-      pgcBlobBusy = false
+      blobSeekUrl = blobUrl
+      blobSeekPct = 100
+      blobSeekBusy = false
       return blobUrl
     }
     function readBody(res) {
@@ -1749,7 +3586,7 @@
         return finalize(parts.filter(Boolean))
       })
     }
-    pgcBlobPromise = probeTotal()
+    blobSeekPromise = probeTotal()
       .then(function (total) {
         totalBytes = total
         if (total > 0) return fetchParallel(total)
@@ -1760,42 +3597,65 @@
         // 探针/并发失败（旧宿主不支持 _br、CDN 拒绝某段等）：退回单条整段下载。
         totalBytes = 0
         doneBytes = 0
-        pgcBlobPct = 0
+        blobSeekPct = 0
         return fetchSequential()
       })
       .then(function (url) {
-        pgcBlobPromise = null
-        pgcBlobCtrl = null
-        var want = pgcBlobWanted
-        pgcBlobWanted = null
-        if (url && want !== null) activatePgcBlob(url, want)
+        blobSeekPromise = null
+        blobSeekCtrl = null
+        var want = blobSeekWanted
+        blobSeekWanted = null
+        if (url && want !== null) activateBlobSeek(url, want)
         return url
       })
       .catch(function (e) {
-        pgcBlobPromise = null
-        pgcBlobCtrl = null
-        pgcBlobBusy = false
-        pgcBlobWanted = null
+        blobSeekPromise = null
+        blobSeekCtrl = null
+        blobSeekBusy = false
+        blobSeekWanted = null
+        var lostResume = blobSeekAutoPlay !== null
+        blobSeekAutoPlay = null
         if (e && e.name === 'AbortError') return ''
-        setStatus('片段下载失败，仍不能拖动：' + (e && e.message ? e.message : e), 'error')
+        // 续播时视频还没加载任何源：缓存失败不能留下一个永远空白的 video（点播放也没用）。
+        // 降级为可看的代理单文件（从头播），并如实说明这次续播没恢复成功。
+        if (lostResume && video !== null && st.current && st.srcRel && isProxySingleFile() && st.pendingSeek !== null) {
+          st.pendingSeek = null
+          try {
+            video.src = st.srcRel
+            video.removeAttribute('data-shown')
+            video.removeAttribute('data-mse')
+            switchingSrc = false
+            playingPending = true
+            tryPlay(!st.muted)
+          } catch (e2) {
+            /* ignore */
+          }
+          setStatus(
+            '续播位置暂时没恢复（片段缓存失败：' + (e && e.message ? e.message : e) + '），已从头播放；稍后拖动或刷新可重试',
+            'error',
+          )
+        } else {
+          setStatus('片段缓存失败，暂时不能拖动：' + (e && e.message ? e.message : e) + '（点播放可从头看）', 'error')
+        }
         throw e
       })
-    return pgcBlobPromise
+    return blobSeekPromise
   }
 
   /**
-   * 番剧单文件/试看在 dsh-app 下不可靠 seek：拖动时用 Blob（已缓存则秒跳，
-   * 未缓存则后台下载完自动跳到目标）。返回 false 表示无法处理。
+   * 代理单文件在 dsh-app 下不可靠 seek（seekable=0，赋值被钳回 0）：拖动/续播时用 Blob
+   *（已缓存则秒跳，未缓存则后台下载完自动跳到目标）。返回 false 表示当前不是这种源。
    */
   function seekViaBlob(target) {
-    if (!st.current || st.current.pgc !== true) return false
+    if (!canBlobSeek()) return false
     if (video === null) return false
     var want = Number(target)
     if (!isFinite(want)) want = 0
-    if (pgcBlobUrl) {
+    if (want < 0.01) want = 0
+    if (blobSeekUrl) {
       // 已缓存但当前还在播代理源：先换成本地 Blob 再跳。
-      if (String(video.src || '') !== pgcBlobUrl) {
-        activatePgcBlob(pgcBlobUrl, want)
+      if (String(video.src || '') !== blobSeekUrl) {
+        activateBlobSeek(blobSeekUrl, want)
         return true
       }
       try {
@@ -1806,22 +3666,85 @@
         return false
       }
     }
-    if (pgcBlobPromise) {
-      pgcBlobWanted = want
-      setStatus(pgcBlobStatusText(), '')
+    if (shouldTryPreviewClip()) {
+      // 充电专属预览单文件：目标在当前局部窗口内就直接原生 seek；窗口外才取
+      // 目标附近的新窗口（最后失败才回退整段缓存）。
+      if (previewClip && String(video.src || '') === previewClip.url && previewNativeSeek(want)) {
+        updateProgressUi()
+        return true
+      }
+      if (previewQueuedSeek(want, st.playing === true || previewClipAutoPlay === true)) {
+        updateProgressUi()
+        return true
+      }
+      var draggingIntent = st.playing === true || previewClipAutoPlay === true
+      if (want <= 0.01 && st.playing === undefined) draggingIntent = true
+      requestPreviewClip(want, draggingIntent, false, 'seek')
       return true
     }
-    pgcBlobWanted = want
+    if (blobSeekPromise) {
+      blobSeekWanted = want
+      setStatus(blobSeekStatusText(), '')
+      return true
+    }
+    blobSeekWanted = want
     setStatus('这个源不能直接拖动，正在缓存片段以便跳转…', '')
-    fetchPgcBlob().catch(noop)
+    fetchBlobSeek().catch(noop)
     return true
   }
 
   /** 试看单文件在后台预取成 Blob：用户稍后拖动时不必现等整段下载。 */
-  function prefetchPgcBlob() {
-    if (!st.current || st.current.pgc !== true || st.current.trial !== true) return
-    if (st.hdEffective || pgcBlobUrl || pgcBlobPromise) return
-    fetchPgcBlob().catch(noop)
+  function prefetchBlobSeek() {
+    // 预览单文件不再在空闲时后台下载整段：改为拖动/续播时只取附近窗口。
+    // 若窗口路径不适用，拖动流程会回退到原整段缓存。
+    if (isPreviewSingle(st.current) || oldHostSingleFallback(st.current)) return
+    if (!canBlobSeek()) return
+    if (st.hdEffective || blobSeekUrl || blobSeekPromise) return
+    if (st.coreSingleSeekable()) return
+    fetchBlobSeek().catch(noop)
+  }
+  /**
+   * 是否值得「自动」在后台预取整段 Blob：番剧试看片段、普通视频的平台预览片段
+   * （充电专属等，只有单文件预览，一般不长）。匿名 720p 这类普通单文件不预取：
+   * 长视频整段可能有几百 MB，抢带宽；用户真拖动/续播时再按需缓存。
+   */
+  function shouldPrefetchBlob(data) {
+    if (!data || data.hd === true) return false
+    if (data.previewOnly === true) return false
+    if (!canBlobSeek() || st.hdEffective || blobSeekUrl || blobSeekPromise) return false
+    if (coreSingleSeekable()) return false
+    return data.pgc === true && data.trial === true && st.trial === true
+  }
+  /** Blob 续播兜底：不加载从 0 开始的代理流，整段缓存后直接跳到上次位置并起播。 */
+  function blobResume(target, autoPlay) {
+    if (video === null) return false
+    if (shouldTryPreviewClip() && !previewIndexUnsupported()) {
+      if (previewClipAutoPlay === null) previewClipAutoPlay = autoPlay === true
+      var fastWant = Number(target) || 0
+      if (previewClip && String(video.src || '') === previewClip.url && previewNativeSeek(fastWant)) {
+        st.pendingSeek = null
+        if (previewClipAutoPlay === true) tryPlay(!st.muted)
+        return true
+      }
+      if (previewQueuedSeek(fastWant, autoPlay === true)) {
+        st.pendingSeek = null
+        return true
+      }
+      requestPreviewClip(fastWant, autoPlay === true, true, 'resume')
+      return true
+    }
+    // 排队期间可能又来一次 applyPendingSeek（旧元素的 canplay 等）——起播意图只记第一次，
+    // 别被中途的 st.playing=false 覆盖成「不自动播」。
+    if (blobSeekAutoPlay === null) blobSeekAutoPlay = autoPlay === true
+    setStatus('正在恢复上次的播放位置 ' + formatTime(target) + '（缓存片段后直接跳转，不会从头播）…', '')
+    blobSeekWanted = target
+    // 本地 Blob 已在（后台预取已完成/同媒体重解析保留）：直接换源并跳，不必再起一轮下载。
+    if (blobSeekUrl) {
+      activateBlobSeek(blobSeekUrl, target)
+      return true
+    }
+    if (!blobSeekPromise) fetchBlobSeek().catch(noop)
+    return true
   }
   /** 高清稳定播放 2.5s 后再预热（避免和 HD 首屏抢带宽）。 */
   function scheduleWarmSingleFile() {
@@ -2221,6 +4144,7 @@
             var target = st.pendingSeek
             st.pendingSeek = null
             st.resumeTarget = Number(target) > 2 ? Number(target) : null
+            if (Number(target) > 1) resumeTimeHint = Number(target)
             dashPlayer.seek(target)
           }
           // 「ready」只表示 init 段已就绪，媒体分片还没到——此时露画面只会是黑屏，
@@ -2393,7 +4317,7 @@
           if (st.current && currentInput()) {
             if (pos !== null) st.pendingSeek = pos
             switchingSrc = true
-            loadAndPlay(currentInput(), { autoPlay: st.playing === true, hd: true })
+            loadAndPlay(currentInput(), { autoPlay: st.playing === true, hd: true, sameMedia: true })
           }
           persist()
           resetDegrading()
@@ -2413,7 +4337,7 @@
     if (st.current && currentInput()) {
       if (pos !== null) st.pendingSeek = pos
       switchingSrc = true
-      loadAndPlay(currentInput(), { autoPlay: st.playing === true, hd: false })
+      loadAndPlay(currentInput(), { autoPlay: st.playing === true, hd: false, sameMedia: true })
     }
     // 把回退原因落盘（state.hdDiag），重启/排障时能直接看到卡在哪一步。
     persist()
@@ -2455,12 +4379,12 @@
         switchingSrc = true
         // 保持原来的播放/暂停状态，别因为切画质就自动开播或停播。
         var wasPlaying = st.playing === true
-        loadAndPlay(currentInput(), { autoPlay: wasPlaying })
+        loadAndPlay(currentInput(), { autoPlay: wasPlaying, sameMedia: true })
       }
     } else if (st.current && currentInput()) {
       if (pos !== null) st.pendingSeek = pos
       // 暂停时打开高清保持暂停；原来在播才自动播
-      loadAndPlay(currentInput(), { hd: true, autoPlay: st.playing === true })
+      loadAndPlay(currentInput(), { hd: true, autoPlay: st.playing === true, sameMedia: true })
     } else {
       // 还没有当前视频：让后续播出的第一支直接上高清（loadAndPlay 缺省跟 st.hd）。
       var typed = inputEl && inputEl.value ? inputEl.value : ''
@@ -2540,6 +4464,9 @@
         else if (st.hdEffective) label = currentQualityName || (formatLabel(st.current.height) || 'DASH')
         else if (st.current.hd === true) label = 'DASH 分轨…'
         else label = '单文件'
+      } else if (isPreviewSingle(st.current) && !st.hdEffective) {
+        // 充电专属等只有平台预览单文件：没有 DASH 可切，标签别写「回退 720p」误导。
+        label = st.trial === true ? '试看（单文件）' : '充电专属 · 仅预览（无 DASH）'
       } else if (!st.hd) {
         label =
           st.loggedIn === true && st.current && st.current.hd === true
@@ -2599,6 +4526,13 @@
    *   hd 覆盖本次是否请求高清（缺省跟 st.hd；降级回 720p 时显式传 false）
    */
   var pendingLoad = null
+  // 递增的「加载意图」序号：每次不是「启动/专注恢复/同媒体切画质」的加载（用户选了别的视频、
+  // 选集、连播切下一支…）都会 +1。启动恢复在等登录态返回期间若看到序号变了，就放弃旧恢复，
+  // 不把用户刚选的片子覆盖回去。
+  var loadIntentSeq = 0
+  // 正在等启动恢复（auth 未就绪 / 防抖 60ms）期间先不写盘：此时 st.current 还是 null、
+  // video.currentTime 还是 0，若恰有 persist（如切面板/主题）会把 state 的 epId/time 覆盖掉。
+  var startupRestore = null
 
   /** 解析请求带超时：万一 /play 卡住，也要能把 busy 释放掉，避免「切高清没反应」。 */
   function fetchJsonTimed(url, opts, ms) {
@@ -2639,20 +4573,36 @@
   }
 
   function loadAndPlay(input, opts) {
+    var isResumeLoad = !!(opts && (opts.resumePrepared === true || opts.sameMedia === true))
+    if (!isResumeLoad) {
+      loadIntentSeq += 1
+      // 还没开始恢复就改选了别的片子：旧的启动恢复信息作废，落盘不能再写回旧片。
+      if (st.current === null) startupRestore = null
+      resumeTimeHint = null
+    }
     if (st.busy) {
+      // 启动自动恢复正在等登录态时用户已经点了别的视频（请求在途）：旧的自动恢复直接作废，
+      // 不能排进 pendingLoad 等用户这次请求结束后再覆盖回去。同媒体切画质/回退仍可排队。
+      if (opts && opts.resumePrepared === true && opts.sameMedia !== true) return
       // 忙碌时不要直接丢弃请求：记住最后一次，当前请求结束后接着执行。
       // （否则「刚切高清又切回来」这类快速操作会被静默忽略，表现为「点了没反应」。）
       pendingLoad = { input: input, opts: opts || null }
       return
     }
     var autoPlay = !(opts && opts.autoPlay === false)
+    // 只有启动/专注恢复或同媒体切清晰度（sameMedia）会预置 pendingSeek。用户这时另点
+    // 一支视频/番剧要从此新片从头开始，不能沿用上一支还排队的续播位置。
+    var resumePrepared = isResumeLoad
     var query = str(input).trim()
     if (query === '') {
       setStatus('请先输入 BV 号 / 视频链接 / 番剧 ep、ss、md 链接', 'error')
       return
     }
+    if (!resumePrepared) st.pendingSeek = null
     // 换集/换视频：释放上一段「按需下载的 Blob」，避免内存越积越多。
-    revokePgcBlob()
+    // 例外：同媒体重解析（切清晰度/降级回退，opts.sameMedia）不换视频，保留已缓存的
+    // Blob（不撤销、不重新整段下载），回退后单文件能继续用同一份 Blob 续播/拖动。
+    if (!(opts && opts.sameMedia === true)) revokeBlobSeek()
     // PGC：ep（单集）/ ss（整季）/ md（媒体页）。请求参数跟着输入走，宿主按 ep 解析。
     var pgc = pgcRefOf(query)
     // wantHd：显式 hd:false = 强制单文件（降级兜底用，绝不回 MSE，避免失败循环）。
@@ -2687,11 +4637,34 @@
       playUrl += '&hd=0'
     }
     playUrl += '&p=' + pid
+    // 这是「恢复上次观看」的加载：普通视频也请宿主向登录账号查最新断点（换 P + 换秒）。
+    // 手动选片/选集/切换画质/自动下一支等不带这个标记，仍按调用方明确指定的 P 播。
+    var accountResumeLoad = !!(opts && opts.accountResume === true)
+    if (accountResumeLoad) playUrl += '&resume=1'
     fetchJsonTimed(playUrl, { cache: 'no-store' }, 20000)
       .then(
         function (data) {
           st.busy = false
           if (!data || data.ok !== true) {
+            // 启动时从整季入口 ss 取账号最新集失败（网络/接口异常）：退回本地记着的 ep，
+            // 不让用户打开工具只看到一条错误、连上次看的集也恢复不了。
+            if (opts && opts.resumeFallbackInput && opts.resumeFallbackTried !== true) {
+              var fb = { autoPlay: opts.autoPlay, resumePrepared: true, resumeFallbackTried: true, manual: opts.manual, accountResume: false }
+              loadAndPlay(opts.resumeFallbackInput, fb)
+              return
+            }
+            if (accountResumeLoad && opts.resumeLocalRetried !== true) {
+              // 账号查询失败/接口报错：再带一次同样的本机输入，但不带账号标记、不查账号，直接取本机记录的 P。
+              loadAndPlay(query, {
+                autoPlay: opts.autoPlay,
+                resumePrepared: true,
+                resumeLocalRetried: true,
+                accountResume: false,
+                manual: opts.manual,
+                pid: pid,
+              })
+              return
+            }
             var message = (data && data.error) || '解析失败'
             setStatus(message, 'error')
             // 手动粘贴/点番剧集失败时不要自动跳到列表下一支（否则会像“随机播放”）。
@@ -2699,7 +4672,28 @@
             syncButtons()
             return
           }
+          // 普通视频向账号查断点时接口读取失败（限流/字段异常）：立即用同一输入但不查账号，
+          // 按本机记录的 bvid + pid + time 重新解析，不让账号查询把启动恢复拖死。
+          if (
+            accountResumeLoad &&
+            data &&
+            data.resumeVia === 'account' &&
+            data.accountState === 'unavailable' &&
+            opts.resumeLocalRetried !== true
+          ) {
+            loadAndPlay(query, {
+              autoPlay: opts.autoPlay,
+              resumePrepared: true,
+              resumeLocalRetried: true,
+              accountResume: false,
+              manual: opts.manual,
+              pid: data.resumeFallback && Number(data.resumeFallback.pid) >= 1 ? Number(data.resumeFallback.pid) : pid,
+            })
+            return
+          }
           st.current = data
+          // 启动恢复已经落到真实数据上：不再拿 startupRestore 当「等恢复」的占位。
+          startupRestore = null
           st.failStreak = 0
           endHandled = false // 新视频：允许结尾再次触发结束处理
           // 宿主返回实际集号：直接贴第 3 集 ep 链接时，选集按钮要跟着高亮第 3 话，
@@ -2746,11 +4740,15 @@
           st.duration = num(data.duration, 0, 0, 1e9)
           st.trial = data.trial === true
           st.fullDuration = num(data.fullDuration, 0, 0, 1e9)
-          // 从账号观看进度续播：宿主从 ss/md 入口选回了账号上次看的那一集，并带回当时的秒数。
-          // （仅「季入口」会给 accountResume=true；点选集 / 输入 ep 链接不会，保留原有行为。）
+          // 从账号观看进度续播：番剧从 ss/md 入口由宿主选回账号上次看的那一集并带回秒数；
+          // 普通视频在启动/专注恢复时带 resume=1，由宿主查账号断点并选回最新那一P + 秒数。
+          // 账号明确无观看记录（accountState=none）→ 该视频从头；读取失败 →
+          // 上面已回退本机 pid/time。手动选集/点分P/切换画质不带 resume 标记，不会被账号接管。
           if (data.accountResume === true) {
             var accResumeSec = Number(data.resumeTime) || 0
             st.pendingSeek = accResumeSec > 3 && (st.duration <= 0 || accResumeSec < st.duration - 5) ? accResumeSec : null
+          } else if (accountResumeLoad && data.resumeVia === 'account' && data.accountState === 'none') {
+            st.pendingSeek = null
           }
           st.srcRel = data.src
           st.srcAbs = ''
@@ -2875,6 +4873,23 @@
             // 否则「重启后高清变回非高清」。当前视频按 720p 单文件播并提示即可。
             destroyDash()
           }
+          // 普通视频（非番剧）登录/高清请求也可能只拿到平台预览单文件（如充电专属视频：
+          // view.is_upower_preview=true 时 playurl 只给 durl、没有 DASH 分轨）。此时
+          // 回退的是单文件而不是「720p」，文案按实际清晰度说，别报错吓人。
+          var fallbackSrcQn = Number(data.quality) || 0
+          var singleFallbackManually = forcedSingle === true
+          if ((wantHd || preferDash) && data.previewOnly === true && !isPgc) {
+            var pvHeight = Number(data.height) || 0
+            st.hdFallback =
+              pvHeight > 0
+                ? '充电专属视频只在平台预览范围内，仅提供 ' + formatLabel(pvHeight) + ' 单文件（没有 DASH 分轨）'
+                : '平台只提供预览单文件，没有 DASH 分轨'
+            st.hdDiag = {
+              status: 'single-preview',
+              reason: st.hdFallback,
+              at: Date.now(),
+            }
+          }
           var src = data.src
           if (
             typeof data.mediaBase === 'string' &&
@@ -2885,6 +4900,59 @@
           ) {
             st.srcAbs = data.mediaBase + src
             src = st.srcAbs
+          }
+          // 记录当前单文件走的是直连还是相对代理：dsh-app 页面的代理单文件 seekable 恒为空。
+          st.srcFallback = st.srcAbs === ''
+          // 代理单文件（dsh-app 下 seekable 恒为 0）要续播：不能把位置直接灌给代理源
+          //（会被钳到 0 并清空 pendingSeek，表现为重启后从头、甚至继续从头自动播）。
+          // 关键一步：先整段缓存成 Blob（被阻塞时后台起播不静默丢弃），再加载本地 Blob
+          // 并跳到目标。直连本机 HTTP 页面（http:）保留原生 seekable 续播路径。
+          var resumeFallbackNeeded =
+            data.hd !== true &&
+            isProxySingleFile() &&
+            st.pendingSeek !== null &&
+            Number(st.pendingSeek) > 0 &&
+            canBlobSeek()
+          if (resumeFallbackNeeded) {
+            var resumeWant = Math.max(0, Number(st.pendingSeek))
+            var previewResume = canPreviewFastClip()
+            if (!previewResume) resumeWant = Math.min(resumeWant, Number(st.duration) || resumeWant)
+            st.pendingSeek = resumeWant
+            playingPending = false
+            st.playing = false
+            if (previewResume) {
+              if (video !== null) {
+                try {
+                  video.pause()
+                  // 不能留下旧代理源在后台带声音缓冲/解码；局部窗口就绪后再装新 src。
+                  if (!previewClipBusy) {
+                    video.removeAttribute('data-shown')
+                    video.removeAttribute('data-mse')
+                  }
+                } catch (e) {
+                  /* ignore */
+                }
+              }
+            } else {
+              try {
+                if (video !== null) video.pause()
+              } catch (e) {
+                /* ignore */
+              }
+            }
+            if (previewResume) {
+              if (previewClip && video !== null && String(video.src || '') === previewClip.url) {
+                if (!previewNativeSeek(resumeWant)) requestPreviewClip(resumeWant, autoPlay, true, 'resume')
+                else st.pendingSeek = null
+              } else if (!previewClipBusy) {
+                requestPreviewClip(resumeWant, autoPlay, true, 'resume')
+              }
+            } else blobResume(resumeWant, autoPlay)
+            updateNow()
+            syncButtons()
+            syncQuality()
+            persist()
+            return
           }
           if (video !== null) {
             video.removeAttribute('data-shown')
@@ -2927,7 +4995,12 @@
             setStatus(trialNote + ' · 已按试看片段播放', '')
             playingPending = false
           } else if (fallbackNote) {
-            setStatus('高清不可用：' + fallbackNote + '，已用 720p 单文件播放', 'error')
+            if (singleFallbackManually) {
+              var singlePx = Number(st.current && st.current.height) || 0
+              setStatus(singlePx > 0 ? '按单文件播放（' + formatLabel(singlePx) + '）' : '按单文件播放', '')
+            } else {
+              setStatus(st.hdFallback ? '当前视频：' + st.hdFallback + '，已按单文件播放' : '当前视频按单文件播放', '')
+            }
             playingPending = false
           } else if (autoPlay) {
             setStatus('加载 720p…', '')
@@ -2941,16 +5014,34 @@
           }
           // 试看单文件：稍后在后台预取成 Blob。用户通常会看一会儿再拖进度，
           // 届时已缓存好就是秒跳；后台预取不刷状态、不影响当前播放。
-          if (data.pgc === true && data.trial === true && data.hd !== true) {
+          // 代理单文件（番剧试看、普通视频的平台预览、匿名 720p 等）都会在后台预取成 Blob：
+          // 用户稍后拖进度就不用现等整段下载；直连页面（已有真实 seekable）不预取，省带宽。
+          if (shouldPrefetchBlob(data)) {
             global.setTimeout(function () {
-              if (!st.current || st.current.epId !== data.epId || st.busy) return
-              prefetchPgcBlob()
+              if (!st.current || st.busy || st.srcRel !== data.src) return
+              prefetchBlobSeek()
             }, 1500)
           }
           persist()
         },
         function (error) {
           st.busy = false
+          if (opts && opts.resumeFallbackInput && opts.resumeFallbackTried !== true) {
+            var fbErr = { autoPlay: opts.autoPlay, resumePrepared: true, resumeFallbackTried: true, manual: opts.manual, accountResume: false }
+            loadAndPlay(opts.resumeFallbackInput, fbErr)
+            return
+          }
+          if (accountResumeLoad && opts.resumeLocalRetried !== true) {
+            loadAndPlay(query, {
+              autoPlay: opts.autoPlay,
+              resumePrepared: true,
+              resumeLocalRetried: true,
+              accountResume: false,
+              manual: opts.manual,
+              pid: pid,
+            })
+            return
+          }
           setStatus('解析请求失败：' + (error && error.message ? error.message : error), 'error')
           onVideoFailedInCarousel()
           syncButtons()
@@ -3117,6 +5208,13 @@
         playPage(1)
         return
       }
+      if (previewClip) {
+        // 预览单文件在局部窗口内：原生 loop 已被关掉，不能把片段内 currentTime
+        // 设回 0（那只是当前小段的开头）。重新从预览流 0s 取开头附近窗口。
+        previewClipAutoPlay = true
+        requestPreviewClip(0, true, false, 'loop')
+        return
+      }
       // 高清（MSE）下 blob 源不参与原生 loop：seek 回 0 等 onSeeked 再播。
       if (st.hdEffective && dashPlayer !== null) {
         seekPlayPending = true
@@ -3149,6 +5247,19 @@
   var lastLiveDiag = 0
   var lastDropped = -1
   function checkPlaybackEnd() {
+    if (previewClip && !previewClipBusy && canPreviewFastClip() && !previewClipWanted) {
+      // 预取失败/网络恢复不依赖 timeupdate（暂停/缓冲等待时 timeupdate 不发），由 800ms 看门狗重试；
+      // maybePrefetchPreviewNext 自己会检查 4s 暂缓、预算、队列已满/已取到尾。
+      var retryDue = Date.now() >= previewBufferRetryAt
+      if (retryDue) maybePrefetchPreviewNext()
+      // 失败暂缓期间只刷新倒计时，不要每 800ms 尝试重启请求。
+      if (retryDue || previewBufferCtrl || previewClipQueue.length) refreshPreviewBufferUi()
+    }
+    if (previewClip && previewClipBusy) {
+      // 等最新目标的小窗落位，别拿上一个窗口的位置判断真实片尾。
+      endHandled = false
+      return false
+    }
     // 缓冲进度层低频刷新：暂停时后台也会继续下载缓冲，不伴随 timeupdate。
     // 只在面板打开时刷新（面板关闭时这条底纹看不见）；打开面板时 openPanel 会主动 updateProgressUi()。
     // renderBuffered 内部还有签名比对，区间没变时不会重建 span。
@@ -3219,13 +5330,19 @@
       }
     }
     if (!st.playing || video === null) return
-    var dur = 0
-    var t = 0
-    try {
-      dur = isFinite(video.duration) && video.duration > 0 ? video.duration : Number(st.duration) || 0
-      t = isFinite(video.currentTime) ? video.currentTime : 0
-    } catch (e) {
-      return
+    // 预览局部窗口的“时长”是整条预览流（约 25 分钟）而不是当前小片段；
+    // 窗口尾由 onVideoEnded/continuePreviewClip 接下一窗，不能被看门狗当成整片结束。
+    var dur = playbackDisplayDuration()
+    var t = videoTime()
+    if (previewClip && !previewClip.reachesSourceEnd) {
+      reportProgress(false)
+      if (t < dur - 1 || previewClip.nextTarget > 0) {
+        // 临近窗口尾且还没自然 ended：有些内核暂停后不派发 ended，主动接下一窗。
+        // 仅在确实还在播放且离窗口尾不足 0.5s 时触发；暂停恢复不会丢位置。
+        if (previewClipNativeRemaining() <= 0.5 && t < dur - 1 && video.ended === true) continuePreviewClip()
+        endHandled = false
+        return
+      }
     }
     if (!(dur > 0)) return
     // 自动跳过片头 / 片尾（每个媒体只自动跳一次；用户手动拖回片头不会反复跳）
@@ -3234,6 +5351,15 @@
     // 画面卡死（没有当前帧且时间不再前进）→ 轻微前进自愈
     recoverStuckFrame(t)
     if (maybeAutoSkip(t, dur)) return
+    if (previewClip && previewClip.reachesSourceEnd) {
+      // 最后一个窗口已覆盖整条预览流末尾：窗口内 aa/尾部几毫秒的尾音可能让
+      // 电影盒时长略超“预览总时长”。以真实 ended / 片段内已耗尽为准收尾，
+      // 不要求逻辑秒数硬达到四舍五入后的总时长。
+      if (video.ended === true || previewClipNativeRemaining() <= 0.5) {
+        if (!endHandled) onEnded()
+      } else if (t < dur - 2) endHandled = false
+      return
+    }
     // 回到中段（seek/重播）→ 允许下一次结束再次触发。
     if (t < dur - 2) {
       endHandled = false
@@ -3255,7 +5381,13 @@
     } catch (e) {
       ended = false
     }
-    if (t >= dur - 0.5 && (manual || ended)) onEnded()
+    if (t >= dur - 0.5 && (manual || ended)) {
+      if (previewClip && !previewClip.reachesSourceEnd) {
+        if (video.ended === true || previewClipNativeRemaining() <= 0.5) continuePreviewClip()
+        return
+      }
+      onEnded()
+    }
   }
 
   /**
@@ -3331,7 +5463,18 @@
       }
       return
     }
+    // 续播的片段还在缓存（video 还没拿到可播的源）：点播放只是把起播意图打开，
+    // 等 Blob 就绪后自动从恢复位置播放；直接 tryPlay 空 video 会被 NotSupportedError 吞掉。
+    if (blobSeekAutoPlay !== null && (!video || !video.src || video.readyState === 0) && !st.playing) {
+      blobSeekAutoPlay = true
+      setStatus('片段缓存完成后，会从上次的播放位置自动开播…', '')
+      syncButtons()
+      persist()
+      return
+    }
     if (st.playing) {
+      // 当前窗已播到尾、正在等本地下一窗时，按暂停应取消自动接窗，而不是只 pause 已 ended 的旧元素。
+      previewContinueWaiting = false
       try {
         video.pause()
       } catch (e) {
@@ -3341,7 +5484,14 @@
       syncButtons()
     } else {
       showLayer()
-      tryPlay(!st.muted)
+      if (previewContinueWaiting && previewClipQueue[0]) {
+        previewContinueWaiting = false
+        tryPlay(!st.muted)
+        continuePreviewClip()
+      } else {
+        tryPlay(!st.muted)
+        if (video !== null && video.ended === true && previewClip && previewClip.nextTarget > 0 && !previewClipBusy) continuePreviewClip()
+      }
     }
   }
 
@@ -3987,14 +6137,62 @@
     // 专注冷启动（还没加载视频，st.current === null）：续播信息暂存在 focusColdPending，
     // 落盘时必须保留它们，否则会把上次的 epId / bvid / time 覆盖成空。
     var cold = st.current === null && st.focusColdPending ? st.focusColdPending : null
-    var time = cold ? Number(cold.time) || 0 : 0
-    if (video !== null) {
+    // 还在等启动恢复（等 auth 就绪 / 60ms 防抖 / 专注冷启动）：这时 st.current 可能还是 null、
+    // video 也是空的，落盘不能因此把 state 里已有的 epId/时间覆盖成空/0。
+    var pending = st.current === null ? cold || startupRestore : null
+    var base = stateBodyRaw(pending ? Number(pending.time) || 0 : 0)
+    if (pending) {
+      base.pgc = pending.pgc === true
+      base.epId = Number(pending.epId) || 0
+      base.seasonId = Number(pending.seasonId) || 0
+      base.bvid = pending.bvid || ''
+      base.epLabel = pending.epLabel || ''
+      base.title = pending.title || ''
+      base.time = Math.round((Number(pending.time) || 0) * 10) / 10
+      base.playing = pending.playing === true || st.playing === true
+    }
+    return base
+  }
+
+  function stateBodyRaw(savedTime) {
+    var time = Number(savedTime) || 0
+    // 代理单文件续播排队中（要等 Blob 缓存完才跳到目标位置）：这段等待期间以 pendingSeek
+    // 为准，不能让旧的/为 0 的 currentTime 把已保存的进度覆盖掉。
+    var waitingBlobResume = blobSeekAutoPlay !== null && st.pendingSeek !== null && Number(st.pendingSeek) > 0
+    if (waitingBlobResume) time = Number(st.pendingSeek)
+    // 预览局部片段/待取窗口在途：用逻辑绝对秒和待跳转目标，不能把片段内 0s 落盘。
+    var waitingPreviewClip = previewClipWanted !== null || previewClipAutoPlay !== null
+    if (waitingPreviewClip && (previewClipAutoPlay !== null || previewClipWanted !== null)) {
+      time = previewClipWanted ? Number(previewClipWanted.target) || 0 : time
+    }
+    if (previewClip && !waitingPreviewClip) {
+      time = videoTime()
+      if (time > 1) resumeTimeHint = null
+    } else if (video !== null && !waitingPreviewClip) {
       try {
-        if (isFinite(video.currentTime)) time = video.currentTime
+        if (!waitingBlobResume && isFinite(video.currentTime) && video.currentTime > 0) {
+          time = video.currentTime
+          // seek 已经真实落地（或用户已自己播放/拖动到别的位置）：兜底目标不再需要。
+          if (time > 1) resumeTimeHint = null
+        }
       } catch (e) {
         /* ignore */
       }
     }
+    // 续播目标还没真正落到 video 上（例如 MSE 还没 ready）时 currentTime 仍是 0：
+    // 落盘用待跳转的目标秒数，别在这段窗口把已有进度写成 0。
+    if (time <= 0 && st.pendingSeek !== null && Number(st.pendingSeek) > 0) time = Number(st.pendingSeek)
+    // MSE ready 时已把 pendingSeek 交给 dashPlayer.seek(target)（并清掉 pendingSeek）；
+    // 在 seek 真正落地前 currentTime 可能仍是 0，这时用刚交给播放器的恢复目标兜底，
+    // 防止 ready/首帧时的 persist 把账号恢复到的进度覆盖成 0。
+    else if (time <= 0 && Number(st.resumeTarget) > 2) time = Number(st.resumeTarget)
+    // 异步 seek 还在路上（ready/首帧 persist 时 currentTime=0，pendingSeek 也已交给 MSE）：
+    // 用最近一次交给播放器的目标兜底。
+    else if (time <= 0 && Number(resumeTimeHint) > 2) time = Number(resumeTimeHint)
+    // 同理：恢复途中还没真正开播，保留上次的起播意图（blobSeekAutoPlay）。
+    var playingNow = st.playing === true
+    if (blobSeekAutoPlay !== null) playingNow = blobSeekAutoPlay === true
+    if (previewClipAutoPlay !== null) playingNow = previewClipAutoPlay === true
     return {
       source: st.source,
       danceupSort: st.danceupSort || 'pubdate',
@@ -4049,16 +6247,16 @@
       preferredQn: st.preferredQn || 0,
       // MSE 诊断（排障用：最近状态 + 回退原因）。
       hdDiag: st.hdDiag || null,
-      bvid: st.current && st.current.bvid ? st.current.bvid : cold ? cold.bvid : '',
+      bvid: st.current && st.current.bvid ? st.current.bvid : '',
       // 番剧没有 bvid：续播必须按 epId 记（另一套键，不破坏 BV 续播）。
-      pgc: st.current ? st.current.pgc === true : !!(cold && cold.pgc),
-      epId: st.current && st.current.epId ? st.current.epId : cold ? cold.epId || 0 : 0,
-      seasonId: st.current && st.current.seasonId ? st.current.seasonId : cold ? cold.seasonId || 0 : 0,
-      epLabel: st.current && st.current.epLabel ? st.current.epLabel : cold ? cold.epLabel || '' : '',
+      pgc: st.current ? st.current.pgc === true : false,
+      epId: st.current && st.current.epId ? st.current.epId : 0,
+      seasonId: st.current && st.current.seasonId ? st.current.seasonId : 0,
+      epLabel: st.current && st.current.epLabel ? st.current.epLabel : '',
       trial: st.trial === true,
       fullDuration: st.fullDuration || 0,
-      title: st.current && st.current.title ? st.current.title : cold ? cold.title || '' : '',
-      playing: st.playing === true,
+      title: st.current && st.current.title ? st.current.title : '',
+      playing: playingNow,
       time: Math.round(time * 10) / 10,
       // 诊断：重启后若续播/拖动仍有问题，看这几个值就能判断是拿不到时长还是 seek 失败。
       diag: {
@@ -4073,6 +6271,9 @@
           return null
         })(),
         cur: video !== null && isFinite(video.currentTime) ? video.currentTime : null,
+        logicalDur: previewClip ? previewLogicalDuration() : undefined,
+        logicalCur: previewClip ? videoTime() : undefined,
+        preview: { stage: previewDiag.stage, error: previewDiag.error, fallback: previewDiag.fallback, clip: previewClip ? { off: previewClip.offsetSec, dur: previewClip.nativeDuration, source: previewClip.sourceDuration, nativeDur: isFinite(video && video.duration) ? video.duration : null } : null, busy: previewClipBusy, wanted: previewClipWanted ? previewClipWanted.target : null, pendingLogical: previewPendingLogical, sourceDur: previewSourceDuration },
         src: st.srcFallback ? 'proxy' : st.srcAbs !== '' ? 'direct' : 'proxy',
       },
     }
@@ -4201,33 +6402,75 @@
         // 不请求 /play、不建 MSE 播放器、不拉弹幕。只记住待恢复的信息，
         // 等用户关掉专注（点「恢复显示」）时才 loadAndPlay（见 toggleFocus）。
         if (st.resume && (s.bvid || s.epId)) {
-          var resumeInput = s.epId && Number(s.epId) > 0 ? 'ep' + s.epId : s.bvid
+          var resumeBaseInput = s.epId && Number(s.epId) > 0 ? 'ep' + s.epId : s.bvid
+          // 启动续播不能只认本地记下的那一集：用户在手机/网页上继续看（可能已经换到更后面的
+          // 集与秒数）时账号进度才是最新的。登录且记得番剧季号时改走整季入口 ss<seasonId>，
+          // 宿主 /play?ss= 会重拉账号最新 user_status.progress，选回账号最后看的集并带回
+          // resumeTime；本地 ep/time 只在未登录、没有季号或读不到账号进度时作回落。
+          var resumeSeason = s.pgc === true && Number(s.seasonId) > 0 ? Number(s.seasonId) : 0
+          var resumeInputFor = function () {
+            if (resumeSeason > 0 && st.loggedIn === true) return 'ss' + resumeSeason
+            return resumeBaseInput
+          }
+          var resumeInput = resumeInputFor()
           st.pendingSeek = num(s.time, 0, 0, 1e9)
           var wasPlaying = s.playing === true && !st.focusOff
+          // 防抖/等登录态期间如果用户已手动点了别的视频/选集，旧恢复必须让位（见 loadIntentSeq）。
+          var resumeSeq = loadIntentSeq
+          startupRestore = {
+            input: resumeBaseInput,
+            time: num(s.time, 0, 0, 1e9),
+            bvid: s.bvid || '',
+            epId: Number(s.epId) || 0,
+            seasonId: Number(s.seasonId) || 0,
+            pgc: s.pgc === true,
+            epLabel: s.epLabel || '',
+            title: s.title || '',
+            playing: s.playing === true,
+          }
           // 启动续播必须等登录态就绪(st.authReady 由 refreshAuth 置位,auth 路由缺失/
           // 失败也会置位,不会卡死):登录用户要走 DASH 才可 seek,否则续播位置会被
           // 不可 seek 的单文件钳回 0——正是「重启从头」的根因。原来的固定 60ms 早于
           // auth 响应,竞态下每次重启都踩中。
           var resumeWhenAuthReady = function () {
+            if (loadIntentSeq !== resumeSeq) {
+              startupRestore = null
+              return
+            }
             if (!st.authReady) {
               global.setTimeout(resumeWhenAuthReady, 80)
               return
             }
             global.setTimeout(function () {
-              loadAndPlay(resumeInput, { autoPlay: wasPlaying })
+              if (loadIntentSeq !== resumeSeq) {
+                startupRestore = null
+                return
+              }
+              var resumeUrl = resumeInputFor()
+              loadAndPlay(resumeUrl, {
+                autoPlay: wasPlaying,
+                resumePrepared: true,
+                // 番剧的账号续播由宿主在 ss/md 入口内部完成；只有登录后的普通视频 BV
+                // 需要带此标记（未登录不查询账号，直接按本机记录恢复）。
+                accountResume: resumeSeason === 0 && s.pgc !== true && st.loggedIn === true,
+                resumeFallbackInput: resumeUrl === resumeBaseInput ? '' : resumeBaseInput,
+                pid: Math.max(1, Math.floor(Number(s.pid) || 1)),
+              })
             }, 60)
           }
           if (st.focusOff) {
             st.focusColdPending = {
-              input: resumeInput,
+              input: resumeBaseInput,
               time: num(s.time, 0, 0, 1e9),
               bvid: s.bvid || '',
               epId: Number(s.epId) || 0,
               seasonId: Number(s.seasonId) || 0,
               pgc: s.pgc === true,
+              pid: Math.max(1, Math.floor(Number(s.pid) || 1)),
               epLabel: s.epLabel || '',
               title: s.title || '',
             }
+            startupRestore = null
           } else {
             resumeWhenAuthReady()
           }
@@ -5072,7 +7315,39 @@
     }
   }
 
+  /** 平台明确标注的充电专属预览：只标预览，不冒充已解锁正片。 */
+  function isChargingPreview(cur) {
+    return !!(cur && cur.pgc !== true && (cur.previewOnly === true || cur.chargingExclusive === true))
+  }
+  function chargingPreviewText(cur) {
+    return cur && cur.pgc !== true && cur.chargingExclusive === true && cur.previewOnly !== true
+      ? '充电专属'
+      : '充电专属 · 仅预览'
+  }
+  function syncChargingBadge() {
+    var cur = st.current
+    var on = isChargingPreview(cur)
+    if (nowLabelEl !== null) {
+      // 保留原来的播放状态文案；充电标志用旁边独立的徽标表示，不能重复读两遍。
+      nowLabelEl.textContent = cur ? (st.playing ? '正在播放' : '已暂停') : '未播放'
+      nowLabelEl.setAttribute('data-on', cur ? '1' : '0')
+    }
+    var badge = chargingBadgeEl
+    if (badge !== null) {
+      badge.textContent = on ? chargingPreviewText(cur) : ''
+      if (on) {
+        badge.removeAttribute('hidden')
+        badge.setAttribute('data-kind', cur.previewOnly === true ? 'charging-preview' : 'charging-exclusive')
+      } else {
+        badge.removeAttribute('data-kind')
+        badge.setAttribute('hidden', '')
+      }
+      badge.setAttribute('aria-label', on ? chargingPreviewText(cur) + '标识' : '充电专属视频预览标志')
+      badge.setAttribute('title', on ? (cur.previewOnly === true ? '平台只提供预览单文件；这是充电专属预览，未解锁正片。' : '平台标注的充电专属视频。') : '')
+    }
+  }
   function updateNow() {
+    syncChargingBadge()
     if (titleEl !== null) {
       if (!st.current) titleEl.textContent = '未播放'
       else if (st.current.pgc === true) {
@@ -5239,10 +7514,7 @@
     // 互斥不变量自愈:单曲循环与列表连播在任何入口(toggle/恢复/未来新代码)都不允许
     // 同时为真——以「列表连播」优先(与 onEnded 的收尾顺序一致)。正常流程无感。
     if (st.loop && st.carousel) st.loop = false
-    if (nowLabelEl !== null) {
-      nowLabelEl.textContent = st.current ? (st.playing ? '正在播放' : '已暂停') : '未播放'
-      nowLabelEl.setAttribute('data-on', st.current ? '1' : '0')
-    }
+    syncChargingBadge()
     if (playBtn !== null) {
       playBtn.textContent = st.playing ? '⏸ 暂停' : '▶ 播放'
       playBtn.setAttribute('aria-pressed', st.playing ? 'true' : 'false')
@@ -5342,7 +7614,7 @@
     if (skipIntroInput !== null) skipIntroInput.value = String(Math.round(Number(st.skipIntroSec) || 0))
     if (skipOutroInput !== null) skipOutroInput.value = String(Math.round(Number(st.skipOutroSec) || 0))
     if (carouselBtn !== null) carouselBtn.setAttribute('aria-pressed', st.carousel ? 'true' : 'false')
-    if (video !== null) video.loop = !st.carousel && st.loop === true
+    if (video !== null) video.loop = !previewClip && !st.carousel && st.loop === true
     if (inputEl !== null && st.current) {
       if (st.current.pgc === true && st.current.epId) inputEl.value = 'ep' + st.current.epId
       else if (st.current.bvid) inputEl.value = st.current.bvid
@@ -5522,7 +7794,19 @@
         // 专注冷启动后关闭专注：这时才开始解析/加载视频（回到上次保存的集与位置）
         if (Number(cold.time) > 0) st.pendingSeek = Number(cold.time)
         setStatus('正在恢复视频…', '')
-        loadAndPlay(cold.input, { autoPlay: true })
+        // 与普通启动一致：登录状态下从整季入口拿账号最新看的那一集；本地集号作回落。
+        var coldInput = cold.input
+        if (cold.pgc === true && Number(cold.seasonId) > 0 && st.loggedIn === true) {
+          coldInput = 'ss' + Number(cold.seasonId)
+        }
+        loadAndPlay(coldInput, {
+          autoPlay: true,
+          resumePrepared: true,
+          // 登录后的普通视频专注冷启动关闭专注后也恢复账号断点；番剧仍走 ss 季入口。
+          accountResume: cold.pgc !== true && st.loggedIn === true,
+          resumeFallbackInput: coldInput === cold.input ? '' : cold.input,
+          pid: Math.max(1, Math.floor(Number(cold.pid) || 1)),
+        })
       } else {
         setStatus('已恢复显示', 'ok')
       }
@@ -5541,7 +7825,7 @@
   function toggleLoop() {
     st.loop = !st.loop
     if (st.loop) st.carousel = false // 互斥：开单曲循环就关列表连播
-    if (video !== null) video.loop = !st.carousel && st.loop === true
+    if (video !== null) video.loop = !previewClip && !st.carousel && st.loop === true
     if (!st.loop) seekPlayPending = false
     setStatus(st.loop ? '单曲循环：开启（放完从头再播）' : '单曲循环：关闭', '')
     syncButtons()
@@ -5552,7 +7836,7 @@
   function toggleCarousel() {
     st.carousel = !st.carousel
     if (st.carousel) st.loop = false // 互斥：开列表连播就关单曲循环
-    if (video !== null) video.loop = !st.carousel && st.loop === true
+    if (video !== null) video.loop = !previewClip && !st.carousel && st.loop === true
     if (st.carousel && !st.queue.length) {
       loadQueue().then(function () {
         if (st.queue.length && st.current === null) playQueueIndex(0)
@@ -6233,7 +8517,7 @@
     var vt = 0
     var rate = 1
     try {
-      vt = video !== null && isFinite(video.currentTime) ? Number(video.currentTime) : 0
+      vt = videoTime()
       rate = video !== null && isFinite(video.playbackRate) && video.playbackRate > 0 ? Number(video.playbackRate) : 1
     } catch (e) {
       vt = 0
@@ -6259,7 +8543,9 @@
       }
       var mt = meta && typeof meta.mediaTime === 'number' && isFinite(meta.mediaTime) ? Number(meta.mediaTime) : NaN
       if (isFinite(mt)) {
-        dmRvfcT = mt
+        // rVFC 的 mediaTime 是局部窗口内的时间；弹幕必须按整条预览流的绝对秒
+        //（开始播放时目标位置如 10:00），否则字体/出场时刻会整体错位。
+        dmRvfcT = mt + (previewClip ? previewClip.offsetSec : 0)
         var p = dmPerfNow()
         var pres =
           meta && typeof meta.presentationTime === 'number' && isFinite(meta.presentationTime) && meta.presentationTime > 0
@@ -6297,12 +8583,7 @@
       rate = 1
     }
     // video.currentTime 是权威的播放位置（用来校验平滑时钟，不让它离谱）
-    var vt = 0
-    try {
-      vt = video !== null && isFinite(video.currentTime) ? Number(video.currentTime) : 0
-    } catch (e) {
-      vt = 0
-    }
+    var vt = videoTime()
     // 首选：由视频帧回调驱动的时钟（精确到每一帧呈现的 mediaTime，再按真实耗时插值）
     if (dmRvfcHas) {
       var rv = dmRvfcT + ((p - dmRvfcP) / 1000) * rate
@@ -6480,12 +8761,7 @@
         dmDomPause()
         // 暂停/缓冲：像官方一样把弹幕**定住**（保留最后一帧），不要清空。
         // 只有暂停期间 seek 了很远才重排（否则恢复播放会从旧位置补一堆）。
-        var pt = 0
-        try {
-          pt = isFinite(video.currentTime) ? video.currentTime : 0
-        } catch (e) {
-          pt = 0
-        }
+        var pt = videoTime()
         if (Math.abs(pt - dmLastTime) > 3) {
           dmDomClear()
           dmIndex = dmIndexFor(pt)
@@ -7314,16 +9590,12 @@
         else title += ' · ' + (st.current.epLabel || '第' + (st.current.epIndex || st.pid) + '话')
         if (st.current.trial) title += '（试看）'
       }
+      if (isChargingPreview(st.current)) title = '【' + chargingPreviewText(st.current) + '】' + title
       miniTitleEl.textContent = title
     }
     if (miniTimeEl !== null) {
-      var cur = 0
-      try {
-        if (video !== null && isFinite(video.currentTime)) cur = video.currentTime
-      } catch (e) {
-        /* ignore */
-      }
-      var dur = Number(st.duration) || 0
+      var cur = videoTime()
+      var dur = playbackDisplayDuration()
       miniTimeEl.textContent = formatTime(cur) + ' / ' + (dur > 0 ? formatTime(dur) : '--:--')
     }
   }
@@ -7801,12 +10073,19 @@
     inputEl = el('input', 'dsbili-input')
     inputEl.type = 'text'
     inputEl.placeholder = '输入 BV 号 / 视频链接 / 番剧 ep、ss、md 链接'
+    /** 顶部输入 BV/视频链接：登录后先向宿主查账号最新断点，和启动恢复一致；其它输入仍按原手动语义。 */
+    function playTypedInput() {
+      var typed = String(inputEl.value || '').trim()
+      var bvInput = !pgcRefOf(typed) && /[bB][vV][0-9A-Za-z]+/.test(typed)
+      // 未登录/不是 BV 链接：仍按 pid=1 从头发起，不发送注定无效的账号查询。
+      loadAndPlay(inputEl.value, { pid: 1, manual: true, accountResume: bvInput && st.loggedIn === true })
+    }
     inputEl.addEventListener('keydown', function (ev) {
-      if (ev && ev.key === 'Enter') loadAndPlay(inputEl.value, { pid: 1, manual: true })
+      if (ev && ev.key === 'Enter') playTypedInput()
     })
     var goBtn = el('button', 'dsbili-btn', '播放')
     goBtn.addEventListener('click', function () {
-      loadAndPlay(inputEl.value, { pid: 1, manual: true })
+      playTypedInput()
     })
     inputRow.appendChild(inputEl)
     inputRow.appendChild(goBtn)
@@ -7817,7 +10096,14 @@
     nowLabelEl = el('div', 'dsbili-now-label', '未播放')
     titleEl = el('div', 'dsbili-now-title', '未播放')
     metaEl = el('div', 'dsbili-now-meta', '输入 BV 号 / 番剧链接开始')
-    now.appendChild(nowLabelEl)
+    var nowTopLine = el('div', 'dsbili-now-topline')
+    nowTopLine.appendChild(nowLabelEl)
+    chargingBadgeEl = el('span', 'dsbili-charge-badge', '')
+    chargingBadgeEl.id = 'dsbili-charge-badge'
+    chargingBadgeEl.setAttribute('hidden', '')
+    chargingBadgeEl.setAttribute('aria-label', '充电专属视频预览标志')
+    nowTopLine.appendChild(chargingBadgeEl)
+    now.appendChild(nowTopLine)
     now.appendChild(titleEl)
     now.appendChild(metaEl)
     now.setAttribute('title', '点击在浏览器打开该视频')
@@ -7894,13 +10180,7 @@
       st.seekTarget = target
       // 拖动中自绘圆点直接跟随手指/鼠标（不等 seeked，否则会往回弹）。
       if (progressThumb !== null) {
-        var dragDur = 0
-        try {
-          dragDur = isFinite(video.duration) && video.duration > 0 ? video.duration : 0
-        } catch (e) {
-          /* ignore */
-        }
-        if (dragDur <= 0 && st.duration > 0) dragDur = st.duration
+        var dragDur = playbackDisplayDuration()
         if (dragDur > 0) {
           progressThumb.style.left = Math.max(0, Math.min(100, (target / dragDur) * 100)) + '%'
           progressThumb.setAttribute('data-has', '1')
@@ -7913,11 +10193,14 @@
         // 单文件：直接改 currentTime 很便宜，浏览器自己处理连续变化。
         // 但 seekable 为空（匿名 720p 经 dsh-app 转发层，无 Range 语义）时赋值会被
         // 钳到 0 → 表现成「一拖就从头」；此时只更新文案不碰 currentTime。
-        // 番剧单文件（试看/回退）即使 seekable 看起来有值，转发层也可能吞掉 seek 的
-        // Range 请求，导致拖动变成从头播：统一跳过，松手后走 Blob 缓存兜底。
-        var pgcSingleDragging = !!(st.current && st.current.pgc === true && !st.hdEffective)
-        if (!pgcSingleDragging && seekableEnd() > 0) {
+        // 相对代理的单文件（番剧试看、普通视频平台预览、匿名 720p 等）在 dsh-app 下
+        // 即使 seekable 看起来有值，转发层也可能吞掉 seek 的 Range 请求 → 拖动变从头播：
+        // 统一跳过，松手后走 Blob 缓存兜底。
+        var proxySingleDragging = isProxySingleFile()
+        if (!proxySingleDragging && seekableEnd() > 0 && !(st.current && st.current.pgc === true && !st.hdEffective)) {
           try {
+            resumeTimeHint = null
+            st.resumeTarget = null
             video.currentTime = target
           } catch (e) {
             /* ignore */
@@ -7925,12 +10208,7 @@
         }
       }
       if (progressTime !== null) {
-        var dur = 0
-        try {
-          dur = isFinite(video.duration) ? video.duration : 0
-        } catch (e) {
-          /* ignore */
-        }
+        var dur = playbackDisplayDuration()
         progressTime.textContent = formatTime(target) + ' / ' + (dur > 0 ? formatTime(dur) : '--:--')
       }
     })
@@ -7950,23 +10228,41 @@
       var target = st.seekTarget
       st.seekTarget = null
       if (target !== null && isFinite(target)) {
+        if (previewClip) {
+          // 预览局部窗口：已本地缓冲的后续窗可直接切过去；窗内原生跳，窗外的全新位置才现取。
+          if (!previewNativeSeek(target) && !previewQueuedSeek(target, st.playing === true || previewClipAutoPlay === true)) {
+            requestPreviewClip(target, st.playing === true || previewClipAutoPlay === true, false, 'seek')
+          }
+          persist()
+          global.setTimeout(updateProgressUi, 160)
+          return
+        }
         if (st.hdEffective && dashPlayer !== null) {
+          resumeTimeHint = null
+          st.resumeTarget = null
           dashPlayer.seek(target)
         } else if (video !== null) {
           // 不可 seek 的源（匿名 720p 单文件经转发层）不赋值：赋值会被钳回 0 重头播。
-          // 番剧单文件（试看/回退）即使 seekable 有值也可能被转发层吞 Range，统一走
-          // 「按需整段缓存 Blob 再跳」，这是唯一稳定的拖动方式。
-          var pgcSingle = !!(st.current && st.current.pgc === true && !st.hdEffective)
-          if (pgcSingle) {
-            if (!seekViaBlob(target)) setStatus('试看片段暂时无法拖动，请稍后重试', 'error')
-          } else if (seekableEnd() > 0) {
+          // 相对代理的单文件（番剧试看/回退、普通视频平台预览、匿名 720p）即使 seekable
+          // 有值也可能被转发层吞 Range，统一走「按需整段缓存 Blob 再跳」这个稳定方式。
+          if (seekableEnd() > 0 && !isProxySingleFile() && !(st.current && st.current.pgc === true && !st.hdEffective)) {
             try {
+              resumeTimeHint = null
+              st.resumeTarget = null
               video.currentTime = target
             } catch (e) {
               /* ignore */
             }
-          } else if (!seekViaBlob(target)) {
-            setStatus('这个播放源不支持拖动进度（登录后走 DASH 分轨即可）', 'error')
+          } else if (seekViaBlob(target)) {
+            // 已进入 Blob 缓存流程（已在缓存也是秒跳）。
+          } else if (st.current && st.current.pgc === true) {
+            setStatus('试看片段暂时无法拖动，请稍后重试', 'error')
+          } else if (!st.current || st.current.hd === true) {
+            // MSE 分轨（st.hdEffective 但 dashPlayer 暂不可用）或没当前视频：不谎称支持。
+            setStatus('高清分轨还在缓冲，稍等再拖动', '')
+          } else {
+            // 单文件但环境不支持 fetch/Blob（旧内核/旧宿主）：如实告知，不叫用户白登录。
+            setStatus('当前环境单文件预览无法拖动进度（缺少本地缓存能力）', 'error')
           }
         }
       }
@@ -7987,6 +10283,10 @@
     progressWrap.appendChild(progressRange)
     progRow.appendChild(progHead)
     progRow.appendChild(progressWrap)
+    previewBufferInfoEl = el('div', 'dsbili-buffer-info', '')
+    previewBufferInfoEl.setAttribute('title', '进度条上浅色的已缓冲部分＝本机已取回、可以立刻播放和跳转的窗口（当前目标起约 5 分钟，受 32MB 上限约束）；不含仅网络还在下载的部分。网络波动时先用这段继续播。')
+    previewBufferInfoEl.setAttribute('hidden', '')
+    progRow.appendChild(previewBufferInfoEl)
     pane('play').appendChild(progRow)
 
     // 登录后高清：开关 + 分轨清晰度（未登录/无分轨时降级展示，但开关仍在）。
@@ -8509,7 +10809,7 @@
     skipIntroAdd.addEventListener('click', function () {
       var vt = null
       try {
-        if (video !== null && isFinite(video.currentTime) && video.currentTime >= 0) vt = Number(video.currentTime)
+      if (video !== null && isFinite(video.currentTime) && video.currentTime >= 0) vt = Number(video.currentTime)
       } catch (e) {
         vt = null
       }
@@ -8570,8 +10870,8 @@
       var vt = null
       var vdur = 0
       try {
-        if (video !== null && isFinite(video.currentTime) && video.currentTime >= 0) vt = Number(video.currentTime)
-        if (video !== null && isFinite(video.duration) && video.duration > 0) vdur = Number(video.duration)
+        if (video !== null && isFinite(video.currentTime) && video.currentTime >= 0) vt = videoTime()
+        vdur = playbackDisplayDuration()
       } catch (e) {
         vt = null
         vdur = 0
@@ -8819,9 +11119,20 @@
     // 关闭页面时立刻落一次进度，尽量让下次启动能接着播。
     try {
       global.addEventListener('beforeunload', function () {
+        // 关闭工具时把「当时看到哪儿」也同步到账号（之前只有本地 state 用了 keepalive）。
+        try {
+          reportProgress(true, !!(video && video.ended === true))
+        } catch (e) {
+          /* ignore */
+        }
         flushState()
       })
       global.addEventListener('pagehide', function () {
+        try {
+          reportProgress(true, !!(video && video.ended === true))
+        } catch (e) {
+          /* ignore */
+        }
         flushState()
       })
     } catch (e) {
@@ -8843,6 +11154,7 @@
     }
     global.__DSH_BILI_BG_API__ = {
       state: st,
+      previewDiag: function () { return { stage: previewDiag.stage, error: previewDiag.error, fallback: previewDiag.fallback, busy: previewClipBusy, wanted: previewClipWanted ? previewClipWanted.target : null, pendingLogical: previewPendingLogical, sourceDur: previewSourceDuration, clip: previewClip ? { off: previewClip.offsetSec, dur: previewClip.nativeDuration, source: previewClip.sourceDuration, next: previewClip.nextTarget, reachesEnd: previewClip.reachesSourceEnd, url: previewClip.url } : null, ctrl: !!previewClipCtrl, indexCached: !!(previewIndexCache && previewIndexCache.info), indexPromise: !!(previewIndexCache && previewIndexCache.promise), indexUnsupported: !!(previewIndexCache && previewIndexCache.unsupported), buffer: { queued: previewClipQueue.map(function (one) { return { off: one.clip.offsetSec, dur: one.clip.nativeDuration, bytes: one.clip.bytes, reachesEnd: one.clip.reachesSourceEnd, url: one.url } }), bytes: previewBufferQueuedBytes(), inflightBytes: previewBufferInflightBytes, budgetUsed: previewBufferBudgetUsed(), limitSec: PREVIEW_BUFFER_AHEAD_SEC, limitBytes: PREVIEW_BUFFER_BYTE_LIMIT, prefetching: !!previewBufferCtrl, waiting: previewContinueWaiting, retryAt: previewBufferRetryAt, error: previewDiag.bufferError } } },
       play: loadAndPlay,
       loadQueue: loadQueue,
       next: next,
@@ -8860,6 +11172,12 @@
         var target = Number(t)
         if (!isFinite(target)) return
         if (dashPlayer !== null) dashPlayer.seek(target)
+        else if (previewClip) {
+          if (!previewNativeSeek(target) && !previewQueuedSeek(target, st.playing === true || previewClipAutoPlay === true)) {
+            requestPreviewClip(target, st.playing === true || previewClipAutoPlay === true, false, 'seek')
+          }
+          updateProgressUi()
+        }
         else if (video !== null) {
           try {
             video.currentTime = target
@@ -8903,7 +11221,7 @@
         stopFfmpegPoll()
         stopWarmSingleFile()
         stopDanmaku()
-        revokePgcBlob()
+        revokeBlobSeek()
         if (endWatchTimer !== null) {
           try {
             global.clearInterval(endWatchTimer)
